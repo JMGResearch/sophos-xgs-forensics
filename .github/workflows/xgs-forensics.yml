@@ -1,23 +1,16 @@
-# Tests for Scripts/Sophos XGS Forensics (Linux): the collector, the live session, disk copies and the
+# Tests the collector, the live session, disk copies and the
 # analyzer, against a made-up firewall (no appliance, no connection to one). They need root for
 # namespaces, loop devices and read-only mounts. The "stick" job builds the boot stick from Ubuntu
 # packages and starts it in virtual machines (BIOS, UEFI, Secure Boot).
-# Runs on pull requests that touch that folder, or by hand (Actions > xgs-forensics > Run workflow).
+# Runs on pull requests, or by hand (Actions > xgs-forensics > Run workflow).
 name: xgs-forensics
 
 on:
   pull_request:
-    paths:
-      - "Scripts/Sophos XGS Forensics (Linux)/**"
-      - ".github/workflows/xgs-forensics.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-
-defaults:
-  run:
-    working-directory: "Scripts/Sophos XGS Forensics (Linux)"
 
 jobs:
   test:

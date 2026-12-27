@@ -337,7 +337,7 @@ EOF
 
 # ------------------------------------------------------------------ data partition content
 mkdir -p "$WORK/data/evidence" "$WORK/data/toolkit"
-for f in README.md xgs_forensic.sh xgs_collect.sh xgs_unpack.py xgs_session.py xgs_disk.py xgs_analyzer.py xgs_make_usb.sh xfa rules iocs usb; do
+for f in README.md LICENSE xgs_forensic.sh xgs_collect.sh xgs_unpack.py xgs_session.py xgs_disk.py xgs_analyzer.py xgs_make_usb.sh xfa rules iocs usb; do
   [ ! -e "$HERE/$f" ] || cp -r "$HERE/$f" "$WORK/data/toolkit/"
 done
 find "$WORK/data/toolkit" -name __pycache__ -type d -prune -exec rm -rf {} +
