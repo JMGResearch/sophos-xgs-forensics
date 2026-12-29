@@ -299,6 +299,19 @@ class Session:
                 return m
         return None
 
+    def who_answers(self, seconds: float) -> str:
+        """After Ctrl-C: "shell" if the marker comes back, "menu" if the shell has ended and a menu asks for a number, else ""."""
+        self.tail = b""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.pump()
+            if re.search(re.escape(self.mark) + rb"END", self.tail):
+                return "shell"
+            self.screen = ANSI.sub("", self.tail.decode("utf-8", "replace")).replace("\r", "")
+            if EXIT.search(self.screen) and ASKS_NUMBER.search(self.screen.rstrip("\n").rsplit("\n", 1)[-1].strip()):
+                return "menu"
+        return ""
+
     def show(self, data: bytes) -> None:
         os.write(1, self.filter(data))
 
@@ -599,15 +612,21 @@ class Session:
         if finished:
             self.link.out += b"QUIT\n"
             self.expect(re.escape(self.mark) + rb"END", 15)
+        there = ""
         for _ in range(0 if finished else 4):
             # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
-            # switching the terminal it only counts as text, so it is repeated until the shell answers.
+            # switching the terminal it only counts as text, so it is repeated until someone answers. Some shells end with
+            # it, and the menu is back: another Ctrl-C or a command would go to the menu then.
             self.link.out[:] = CTRL_C
-            self.expect(rb"(?!)", 1)
-            self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
-            if self.expect(re.escape(self.mark) + rb"END", 4):
+            there = self.who_answers(1)
+            if not there:
+                self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
+                there = self.who_answers(4)
+            if there:
                 break
-        self.type_line("stty echo opost;unset S;exit")
+        if there != "menu":
+            self.screen = ""
+            self.type_line("stty echo opost;unset S;exit")
         tried = not self.a.manual_menu
         if tried and self.log_out():
             self.say("Logged out of the firewall. The console cable is no longer needed.")
@@ -634,7 +653,7 @@ class Session:
         in front of the word Exit, and only when a menu asks for a number."""
         self.say("Logging out of the firewall. Ctrl-]: skip.")
         dec = codecs.getincrementaldecoder("utf-8")("replace")
-        self.screen, picks, enters = "", 0, 0
+        picks = enters = 0          # self.screen holds the menu if it is there already
         self.last = time.monotonic()
         end = self.last + 60
         while time.monotonic() < end and not self.quit:

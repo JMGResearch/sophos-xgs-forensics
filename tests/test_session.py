@@ -43,6 +43,9 @@ class SessionTests(H.TempCase):
             "loss": dict(source=relay("loss", 9000), args=quick),
             "cut": dict(source=relay("cut", 60000), args=quick),
             "stop": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03"),
+            # some shells (BusyBox 1.30) end after Ctrl-C, so that the menu is back at once
+            "stop_ends_shell": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03",
+                                    env={"FAKE_SHELL": "/bin/bash --norc --noprofile", "PROMPT_COMMAND": "[ $? != 130 ] || exit"}),
             "term": dict(source=H.MOCK, args=quick, stop=signal.SIGTERM),
             "terminal": dict(source=H.MOCK, args=quick, terminal=True, env={"MOCK_CONSOLE": "1"}),
             "leave": dict(source=H.MOCK, args=quick + ["--manual-menu"], terminal=True, env={"MOCK_CONSOLE": "1"}, steps=[
@@ -169,7 +172,9 @@ class SessionTests(H.TempCase):
         self.assertEqual(self.menus("terminal"), ["main 5", "device 3", "device 0", "main 0", ""])
         # also with a system message on top of the menu, and after an early stop
         self.assertEqual([n for n in self.menus("noise") if not n.endswith(" ")][-3:], ["device 0", "main 0", ""])
-        self.assertEqual(self.menus("stop")[-3:], ["device 0", "main 0", ""])
+        for name in ("stop", "stop_ends_shell"):
+            self.assertEqual(self.menus(name), ["main 5", "device 3", "device 0", "main 0", ""], name)
+        self.assertNotIn("stty echo", self.read("stop_ends_shell", "logs/session_typed.txt"))       # the shell was gone
 
     def test_the_user_logs_out(self):
         """With --manual-menu, or when a menu has no Exit: the tool types no number and says what to do."""
