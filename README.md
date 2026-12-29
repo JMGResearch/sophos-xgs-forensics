@@ -56,7 +56,7 @@ chmod +x *.sh *.py
 
 You type the password yourself; it goes straight to the firewall and is not recorded. The script then picks 5 (Device Management) and 3 (Advanced Shell), types the collector into a shell variable, checks its hash and runs it. It never types anything until it recognizes the menu or a shell prompt. Over a console it logs out again at the end (Exit in both menus), so that no open session stays behind; you do not have to type anything.
 
-- Ctrl-C stops and keeps what has arrived. Ctrl-T starts at a prompt the script does not recognize. `--manual-menu` leaves the menus and the logout to you.
+- Ctrl-C stops and keeps what has arrived. Where the firewall's shell ignores it, the collector ends after the part it is working on. Ctrl-T starts at a prompt the script does not recognize. `--manual-menu` leaves the menus and the logout to you.
 - Suspicious files are copied for a closer look, including programs that were deleted while they still run. `--get PATH` adds your own, `--no-pull` switches this off.
 - Over a console the default is `--quick`, with 64 KiB of each log and files cut at 512 KiB (the hash of the whole file is recorded anyway). Expect very roughly 30 to 45 minutes at 38400 baud. SSH takes a few minutes and collects more.
 - Messages that the firewall prints in between do no harm: every part carries a hash, and a damaged part is asked for again.

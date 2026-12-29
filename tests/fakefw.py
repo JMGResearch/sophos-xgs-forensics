@@ -97,6 +97,7 @@ ip link set lo up
 sleep 5000 &
 httpd -f -p 127.0.0.1:4444 -h /usr/share/www &
 [ ! -x /sbin/extra ] || . /sbin/extra
+[ -z "$FAKE_NO_CTRL_C" ] || trap '' INT
 exec ${FAKE_SHELL:-/bin/sh}
 """
 EXTRA = """

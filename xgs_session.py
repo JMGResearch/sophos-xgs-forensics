@@ -303,7 +303,7 @@ class Session:
         """After Ctrl-C: "shell" if the marker comes back, "menu" if the shell has ended and a menu asks for a number, else ""."""
         self.tail = b""
         end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        while time.monotonic() < end and not self.quit:
             self.pump()
             if re.search(re.escape(self.mark) + rb"END", self.tail):
                 return "shell"
@@ -612,18 +612,27 @@ class Session:
         if finished:
             self.link.out += b"QUIT\n"
             self.expect(re.escape(self.mark) + rb"END", 15)
-        there = ""
-        for _ in range(0 if finished else 4):
-            # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
-            # switching the terminal it only counts as text, so it is repeated until someone answers. Some shells end with
-            # it, and the menu is back: another Ctrl-C or a command would go to the menu then.
-            self.link.out[:] = CTRL_C
-            there = self.who_answers(1)
-            if not there:
-                self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
-                there = self.who_answers(4)
-            if there:
+        there, tries = "", 0
+        while not finished and not there and not self.quit:
+            tries += 1
+            if tries <= 4:
+                # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
+                # switching the terminal it only counts as text, so it is repeated until someone answers. Some shells end
+                # with it, and the menu is back: another Ctrl-C or a command would go to the menu then.
+                self.link.out[:] = CTRL_C
+                there = self.who_answers(1)
+                if not there:
+                    if tries > 1:       # Ctrl-C may be switched off here: end the transfer of the collector, or the collector
+                        for line in ("", self.mark.decode() + " EOF", "QUIT"):
+                            self.type_line(line)
+                    self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
+                    there = self.who_answers(4)
+            elif time.monotonic() - self.last > 30:
                 break
+            else:
+                if tries == 5:
+                    self.say("Ctrl-C has no effect on this firewall. Waiting until the collector ends. Ctrl-]: do not wait.")
+                there = self.who_answers(5)
         if there != "menu":
             self.screen = ""
             self.type_line("stty echo opost;unset S;exit")

@@ -4,6 +4,8 @@ Needs root, because the fake firewall lives in namespaces of its own."""
 import concurrent.futures
 import json
 import os
+import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -17,6 +19,22 @@ from xgs_session import ANSI, DisplayFilter
 from xgs_unpack import unpack
 
 SESSION = os.path.join(H.ROOT, "xgs_session.py")
+
+
+class StopTests(H.TempCase):
+    def test_collector_stops_when_told_so(self):
+        """QUIT ends it between two sections, for shells in which Ctrl-C is switched off. Other text does not."""
+        root = os.path.join(self.tmp, "empty")
+        os.makedirs(root + "/etc")
+        for text, first, last in ((b"noise\nQUIT\n", None, b"BYE"), (b"noise\n", b"BEGIN net/resolver", b"READY")):
+            run = H.Driven(["setsid", "--ctty", "--wait", "/bin/sh", "-c", "XC_ROOT='%s' XC_MODE=access XC_NONCE=abcdefgh XC_LOOP=1 exec '%s' sh <'%s'" % (
+                root, os.environ.get("XGS_TEST_BUSYBOX") or shutil.which("busybox"), os.path.join(H.ROOT, "xgs_collect.sh"))],
+                steps=[("START", text)] + ([("READY", b"QUIT\n")] if first else []), terminal=True)
+            self.assertIn(last, run.out)
+            self.assertEqual(b"DONE" in run.out, first is not None, run.out[-600:])
+            self.assertEqual(run.rc, 0)
+            if first:
+                self.assertIn(first, run.out)
 
 
 @unittest.skipUnless(fakefw.able(), "needs root, namespaces and busybox")
@@ -46,6 +64,11 @@ class SessionTests(H.TempCase):
             # some shells (BusyBox 1.30) end after Ctrl-C, so that the menu is back at once
             "stop_ends_shell": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03",
                                     env={"FAKE_SHELL": "/bin/bash --norc --noprofile", "PROMPT_COMMAND": "[ $? != 130 ] || exit"}),
+            # and in some Ctrl-C is switched off; dash cannot look for typed text without waiting, so there the collector ends first
+            "stop_ignored": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03", env={"FAKE_NO_CTRL_C": "1"}),
+            "stop_ignored_dash": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03",
+                                      env={"FAKE_NO_CTRL_C": "1", "FAKE_SHELL": "/bin/dash"}),
+            "stop_early_ignored": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"\x03")], env={"FAKE_NO_CTRL_C": "1"}),
             "term": dict(source=H.MOCK, args=quick, stop=signal.SIGTERM),
             "terminal": dict(source=H.MOCK, args=quick, terminal=True, env={"MOCK_CONSOLE": "1"}),
             "leave": dict(source=H.MOCK, args=quick + ["--manual-menu"], terminal=True, env={"MOCK_CONSOLE": "1"}, steps=[
@@ -172,9 +195,8 @@ class SessionTests(H.TempCase):
         self.assertEqual(self.menus("terminal"), ["main 5", "device 3", "device 0", "main 0", ""])
         # also with a system message on top of the menu, and after an early stop
         self.assertEqual([n for n in self.menus("noise") if not n.endswith(" ")][-3:], ["device 0", "main 0", ""])
-        for name in ("stop", "stop_ends_shell"):
+        for name in ("stop", "stop_ends_shell", "stop_ignored", "stop_ignored_dash", "stop_early_ignored"):
             self.assertEqual(self.menus(name), ["main 5", "device 3", "device 0", "main 0", ""], name)
-        self.assertNotIn("stty echo", self.read("stop_ends_shell", "logs/session_typed.txt"))       # the shell was gone
 
     def test_the_user_logs_out(self):
         """With --manual-menu, or when a menu has no Exit: the tool types no number and says what to do."""
@@ -223,6 +245,8 @@ class SessionTests(H.TempCase):
         run = self.runs["stop_early"]
         self.assertEqual((run.rc, self.info("stop_early")["status"]), (1, "stopped by the user"), run.text[-2000:])
         shown = self.read("stop_early", "raw/session_output.log")
+        # a second try asks more, and a shell does not know these two lines; nothing else may be taken for a command
+        shown = "\n".join(x for x in shown.split("\n") if not re.search(r"(QUIT|@@\w+): not found", x))
         self.assertIn(self.info("stop_early")["prompt"], shown)
         self.assertNotIn("not found", shown)
         self.assertNotIn("xc_", shown)

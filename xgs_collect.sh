@@ -35,7 +35,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.5
+XC_VER=1.1.6
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -45,6 +45,7 @@ XC_HASH_KB=${XC_HASH_KB:-20480}
 XC_GET_KB=${XC_GET_KB:-32768}
 XC_MAX_FILES=${XC_MAX_FILES:-250000}
 XC_ONLY=
+XC_POLL=0
 LC_ALL=C; export LC_ALL
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:$PATH; export PATH
 XC_TAB=$(printf '\t')
@@ -136,8 +137,17 @@ xc_args() {
 # ------------------------------------------------------------------ output framing
 # xc_emit NAME ENCODING CMD... : run CMD and send its output as one section. The hash at the end
 # covers what was sent, so the receiving side can tell when a section was damaged on the way.
+# The workstation can type QUIT while the collection runs: Ctrl-C has no effect in a shell that was started with it switched off.
+# shellcheck disable=SC3045
+xc_stop() {
+  while read -t 0 </dev/tty; do
+    IFS= read -r xc_req </dev/tty || return 0
+    if [ "$xc_req" = QUIT ]; then printf '\n@@%s BYE\n' "$XC_NONCE"; exit 0; fi
+  done
+}
 xc_emit() {
   [ -z "$XC_ONLY" ] || [ "$XC_ONLY" = "$1" ] || return 0
+  [ "$XC_POLL" = 0 ] || xc_stop
   xc_n=$1; xc_e=$2; shift 2
   printf '\n@@%s BEGIN %s %s\n' "$XC_NONCE" "$xc_n" "$xc_e"
   if [ "$XC_LIVEHASH" = 1 ] && [ -n "$XC_SUM" ]; then
@@ -775,7 +785,11 @@ xc_all() {
 }
 
 printf '\n@@%s START %s\n' "$XC_NONCE" "$XC_VER"
+# only if this shell can look for typed text without waiting for it
+# shellcheck disable=SC3045
+if [ "${XC_LOOP:-0}" = 1 ] && (: </dev/tty) 2>/dev/null && (read -t 0 </dev/null) 2>/dev/null && ! { sleep 1; echo; } | read -t 0; then XC_POLL=1; fi
 xc_all
+XC_POLL=0
 printf '\n@@%s DONE\n' "$XC_NONCE"
 if [ "${XC_LOOP:-0}" = 1 ]; then
   printf '\n@@%s READY\n' "$XC_NONCE"
