@@ -22,7 +22,8 @@
 # Settings (environment):
 #   XC_NONCE      marker used in the section headers
 #   XC_ROOT       path prefix: empty on the firewall, the mount point for a mounted drive
-#   XC_MODE       full | quick (meant for a serial console) | hardware (machine and disks only)
+#   XC_MODE       full | quick (meant for a serial console) | hardware (machine and disks only) |
+#                 access (accounts, keys and start scripts only)
 #   XC_LOGS       key | all | none
 #   XC_LOG_KB     newest KiB taken from each log
 #   XC_HASH_KB    largest file that is hashed
@@ -34,7 +35,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.4
+XC_VER=1.1.5
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -685,8 +686,25 @@ xc_serve() {
 }
 
 # ------------------------------------------------------------------ run
+xc_access() {   # who can log in, and what starts by itself
+  xc_sec access/accounts xc_accounts
+  xc_sec access/password_state xc_shadow
+  xc_sec access/ssh_config xc_sshconf
+  xc_sec access/ssh_keys xc_keys
+  xc_sec access/profiles xc_profiles
+  xc_sec access/shell_history xc_history
+  xc_sec persist/cron xc_cron
+  xc_sec persist/init xc_init
+  xc_sec persist/preload xc_preload
+  xc_sec net/resolver xc_resolv
+}
 xc_all() {
   xc_sec device/collector xc_self
+  if [ "$XC_MODE" = access ]; then
+    xc_sec device/identity xc_ident
+    xc_access
+    return 0
+  fi
   if [ "$XC_MODE" = hardware ]; then
     xc_sec device/time_start xc_when
     xc_sec device/uname xc_uname
@@ -739,16 +757,7 @@ xc_all() {
   xc_sec sophos/hotfix_files xc_hotfix
   xc_sec boot/config xc_bootcfg
   xc_sec kernel/module_files xc_kofiles
-  xc_sec access/accounts xc_accounts
-  xc_sec access/password_state xc_shadow
-  xc_sec access/ssh_config xc_sshconf
-  xc_sec access/ssh_keys xc_keys
-  xc_sec access/profiles xc_profiles
-  xc_sec access/shell_history xc_history
-  xc_sec persist/cron xc_cron
-  xc_sec persist/init xc_init
-  xc_sec persist/preload xc_preload
-  xc_sec net/resolver xc_resolv
+  xc_access
   xc_sec files/overview xc_overview
   xc_sec files/list xc_list
   xc_sec files/suid xc_suid

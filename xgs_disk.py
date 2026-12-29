@@ -47,7 +47,7 @@ from xfa.util import MiB, human_bytes, parse_colon_kv, read_text, sanitize  # no
 
 MOUNTABLE = ("ext", "xfs", "btrfs", "squashfs", "erofs", "f2fs", "vfat", "iso9660")
 MAX_CARVED, MAX_CARVED_BYTES, MAX_ELF = 4000, 4 << 30, 64 * MiB
-MAX_NESTED, MAX_UNLISTED = 6, 64
+MAX_NESTED, MAX_UNLISTED, MAX_SYSTEMS = 6, 64, 12
 # where a file system has its mark, counted from its first byte
 MARKS = (("ext", 1080, b"\x53\xef"), ("vfat", 82, b"FAT32   "), ("vfat", 54, b"FAT16   "), ("vfat", 54, b"FAT12   "),
          ("xfs", 0, b"XFSB"), ("squashfs", 0, b"hsqs"), ("erofs", 1024, b"\xe2\xe1\xf5\xe0"), ("f2fs", 1024, b"\x10\x20\xf5\xf2"),
@@ -574,6 +574,28 @@ def compose(trees: List[Tuple[str, Optional[str], str]], root: str) -> Dict[str,
     return places
 
 
+def leftovers(trees: List[Tuple[str, Optional[str], str]], places: Dict[str, str], parts: Dict[str, Dict[str, object]]) -> List[Tuple[str, ...]]:
+    """Folders of the tree that are not where the firewall had them: a second system, a file system of an earlier
+    installation, or the "upper" folder of an overlay, which holds only what was changed against a firmware image.
+    [(name, folder, where it was, last written, "earlier" or "-", "changes" or "everything")]"""
+    out: List[Tuple[str, ...]] = []
+    newest = max([int(str(p["written"])) for p in parts.values() if p["kind"] == "ext"] or [0])
+    for name, role, folder in trees:
+        p, place, upper = parts.get(name, {}), places.get(name, "/").rstrip("/"), os.path.join(folder, "upper")
+        written = int(str(p["written"])) if p.get("kind") == "ext" else 0       # others only say when they were made
+        last = str(p.get("last", "")).rstrip("/")
+        if not os.path.islink(upper) and any(os.path.isdir(os.path.join(upper, n)) for n in ("etc", "bin", "sbin", "usr", "lib", "scripts", "root")):
+            row = (place + "/upper", "/", "changes")
+        elif role == "" and place:
+            row = (place, "/", "everything")
+        elif place == "/" + name and re.match(r"^(/[A-Za-z0-9._-]+)+$", last):
+            row = (place, last, "everything")
+        else:
+            continue
+        out.append((name, row[0], row[1], day(written) if written else "-", "earlier" if written and newest - written > 86400 else "-", row[2]))
+    return out
+
+
 def nested_images(folder: str, skip: str) -> Iterator[Tuple[str, str]]:
     """Large files that hold a file system or an initramfs of their own."""
     dev = os.lstat(folder).st_dev
@@ -827,6 +849,14 @@ def cmd_prepare(a) -> int:
             rows.append((name, label, "", os.path.getsize(path), kind + " file", label, text + (" (partly unpacked: %s)" % err if err else "")))
     places = compose(trees, root) if trees else {}
     os.makedirs(root, exist_ok=True)
+    left = leftovers(trees, places, {str(p["name"]): p for d in layout for p in d["parts"]})
+    systems = [r[0] for r in left if r[2] == "/"]
+    if len(systems) > MAX_SYSTEMS:
+        c.note("partial", "further systems on the disk", "%d found; accounts and start scripts were checked in the first %d" % (len(systems), MAX_SYSTEMS))
+        left = [r for r in left if r[2] != "/" or r[0] in systems[:MAX_SYSTEMS]]
+    with open(os.path.join(c.dir, "leftovers.tsv"), "w", encoding="utf-8") as fh:
+        fh.write("name\tfolder\twas\tlast_written\tinstallation\tholds\n")
+        fh.writelines("\t".join(r) + "\n" for r in left)
     state = {"empty": "empty", "swap": "swap", "encrypted": "encrypted", "luks": "encrypted", "unknown": "unknown", "lvm": "unreadable", "raid": "unreadable"}
     explain = {"luks": "LUKS encryption: the key is needed", "lvm": "LVM volumes are not opened automatically",
                "raid": "RAID member that cannot be read on its own"}
@@ -854,7 +884,8 @@ def cmd_prepare(a) -> int:
         c.note("missing", "files", "no partition of this disk could be read")
     elif "/" not in places.values():
         c.note("missing", "system files", "no partition holds the firewall's system files (/etc, /bin) in readable form: accounts, start scripts and "
-                                          "programs could not be checked from the disk. Collect from the running firewall as well.")
+                                          "programs could not be checked from the disk. Collect from the running firewall as well."
+                                          + (" Another system on this disk was checked: %s." % ", ".join(systems[:MAX_SYSTEMS]) if systems else ""))
     return 0 if not damaged else 3 if layout else 1
 
 

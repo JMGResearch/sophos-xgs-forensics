@@ -23,6 +23,24 @@ def quiet(*_):
 
 
 # ---------------------------------------------------------------------- without root
+class LeftoverTests(H.TempCase):
+    def test_which_folders_are_leftovers(self):
+        def folder(name, *names):
+            for n in names:
+                os.makedirs(os.path.join(self.tmp, name, n))
+            return os.path.join(self.tmp, name)
+        trees = [("a", "", folder("a", "etc", "bin", "lib")), ("b", None, folder("b", "upper/etc", "work")), ("c", "", folder("c", "etc", "bin", "lib")),
+                 ("d", "var", folder("d", "log")), ("e", "var", folder("e", "log")), ("f", None, folder("f", "x")), ("g", None, folder("g", "x"))]
+        os.symlink("/", os.path.join(self.tmp, "g", "upper"))       # must not lead out of the evidence
+        places = {"a": "/", "b": "/b", "c": "/c", "d": "/var", "e": "/e", "f": "/f", "g": "/g"}
+        new, old = 1766600000, 1745000000
+        parts = {n: {"kind": k, "written": w, "last": last} for n, k, w, last in (
+            ("a", "ext", new, "/"), ("b", "ext", old, "/"), ("c", "squashfs", old, ""), ("d", "ext", new, "/var"), ("e", "ext", old, "/var"),
+            ("f", "ext", old, "/bad\tname"), ("g", "ext", old, "/"))}
+        self.assertEqual([r[:3] + r[4:] for r in D.leftovers(trees, places, parts)], [
+            ("b", "/b/upper", "/", "earlier", "changes"), ("c", "/c", "/", "-", "everything"), ("e", "/e", "/var", "earlier", "everything")])
+
+
 class TableTests(H.TempCase):
     def image(self, name, size=8 << 20, table=None, sector=512):
         p = os.path.join(self.tmp, name)
@@ -333,7 +351,7 @@ class DiskRuns(H.TempCase):
         res = self.result("hidden")
         self.assertEqual({k: v for k, v in self.places("hidden").items() if k != "sda2"}, {
             "sda1": "/boot", "sda_unlisted1": "/", "sda_unlisted2": "/content", "sda_unlisted3": "/sda_unlisted3", "sda_unlisted4": "/var",
-            "sda_unlisted2_file1": "/sda_unlisted2_file1"})
+            "sda_unlisted5": "/sda_unlisted5", "sda_unlisted2_file1": "/sda_unlisted2_file1"})
         rows = {r.split("\t")[1]: r for r in self.read("hidden", "disk/partitions.tsv").splitlines()}
         self.assertIn("last used as /var, last written 2024-03-09 16:00 UTC; not in the partition table", rows["sda_unlisted3"])
         listing = self.read("hidden", "collected/files/list.txt")
@@ -342,9 +360,19 @@ class DiskRuns(H.TempCase):
         self.assertIn("file /image.img of sda_unlisted2", self.read("hidden", "disk/signatures.tsv"))
         # every hit is named, and a block list or a check is not taken for the attack
         hits = [r.split("\t") for r in self.read("hidden", "disk/raw_hits.tsv").splitlines()[1:]]
-        self.assertEqual({h[3] for h in hits}, {"file /content/hotfix/check.sh", "file /content/feeds/atp.csv", "file /var/db/atp.db"})
+        self.assertEqual({h[3] for h in hits}, {"file /content/hotfix/check.sh", "file /content/feeds/atp.csv", "file /var/db/atp.db", "file /sda_unlisted5/upper/scripts/system/check.sh"})
         self.assertEqual({f["severity"] for f in res["findings"] if f["rule"] == "RAW-IOC"}, {"INFO"})
-        self.assertEqual([f["title"] for f in res["findings"] if f["severity"] in ("CRITICAL", "HIGH", "MEDIUM")], [])
+        self.assertTrue(all("not an infection" in f["title"] for f in res["findings"] if f["rule"] == "RAW-IOC"))
+        # the earlier installation: only its changed files are left, and its second account with full control is reported as such
+        self.assertEqual([f["title"] for f in res["findings"] if f["severity"] in ("CRITICAL", "HIGH", "MEDIUM")],
+                         ["Earlier installation (sda_unlisted5): Another account has full control: helper"])
+        self.assertEqual([r.split("\t")[:3] + r.split("\t")[4:] for r in self.read("hidden", "disk/leftovers.tsv").splitlines()[1:]], [
+            ["sda_unlisted5", "/sda_unlisted5/upper", "/", "earlier", "changes"], ["sda_unlisted3", "/sda_unlisted3", "/var", "earlier", "everything"]])
+        about = "\n".join(res["inventory"]["Earlier installation (sda_unlisted5)"])
+        for text in ("last written 2025-04-20", "firmware image: 4 files", "accounts with a shell: helper", "/root/.ssh/authorized_keys old@example", "programs: 20"):
+            self.assertIn(text, about)
+        self.assertEqual(self.read("hidden", "systems/sda_unlisted5/access/password_state.txt").split(), ["root", "set", "1", "helper", "locked", "1"])
+        self.assertNotIn("old@example", str([f for f in res["findings"] if not f["title"].startswith("Earlier")]))
         area = self.read("hidden", "disk/unread_areas.tsv").splitlines()[1:]
         self.assertTrue([a for a in area if "random-looking" in a and int(a.split("\t")[2]) >= 19 << 20], area)
         self.assertIn("look encrypted", " ".join(c["detail"] for c in res["coverage"] if c["status"] == "missing"))
@@ -357,7 +385,7 @@ class DiskRuns(H.TempCase):
     def test_badly_damaged_disk_still_ends_with_a_report(self):
         self.result("damaged")
         self.assertNotIn("Traceback", self.read("damaged", "logs/disk_prepare.log") + self.read("damaged", "logs/disk_search.log"))
-        self.assertIn("/content", self.places("damaged").values())
+        self.assertGreaterEqual(len([x for x in self.places("damaged").values() if x.startswith("/")]), 3)      # what can still be read is read
 
     def test_text_around_a_value(self):
         from xfa.checks import raw_context

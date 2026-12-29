@@ -20,7 +20,7 @@
 set -uo pipefail
 umask 077
 
-SCRIPT_VERSION="1.1.2"
+SCRIPT_VERSION="1.2.0"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
@@ -553,18 +553,20 @@ done
 # ------------------------------------------------------------ getting the evidence
 declare -a SCAN=()
 TREE=""         # the firewall's file system as a folder on this machine
-offline_collect() {   # offline_collect TREE [recording to add]
-  local start rc nonce
+offline_collect() {   # offline_collect TREE [recording to add] [further system: its name]
+  local start rc nonce out="$CASE/raw/disk_collect.txt" to="$CASE/collected" mode=full
+  if [ -n "${3:-}" ]; then out="$CASE/raw/system_$3.txt"; to="$CASE/systems/$3"; mode=access; fi
   nonce="$(head -c 12 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
-  log INFO "reading the firewall's files (list, hashes, accounts, start scripts, logs)"
+  if [ "$mode" = full ]; then log INFO "reading the firewall's files (list, hashes, accounts, start scripts, logs)"
+  else log INFO "another system on this disk, $3: reading its accounts, keys and start scripts"; fi
   start=$(ts)
-  XC_ROOT="$1" XC_MODE=full XC_LOGS=all XC_LOG_KB=65536 XC_MAX_FILES=2000000 XC_NONCE="$nonce" sh "$COLLECT" 2>/dev/null </dev/null >"$CASE/raw/disk_collect.txt"
+  XC_ROOT="$1" XC_MODE="$mode" XC_LOGS=all XC_LOG_KB=65536 XC_MAX_FILES=2000000 XC_NONCE="$nonce" sh "$COLLECT" 2>/dev/null </dev/null >"$out"
   rc=$?
   printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" collect "XC_ROOT=$1 sh $COLLECT" >>"$CMDLOG"
-  unpack_into_case ${2:+"$2"} "$CASE/raw/disk_collect.txt"
+  unpack_into_case "$to" ${2:+"$2"} "$out"
 }
-unpack_into_case() {   # recordings...
-  python3 -I - "$SCRIPT_DIR" "$CASE/collected" "$@" <<'PY'
+unpack_into_case() {   # folder recordings...
+  python3 -I - "$SCRIPT_DIR" "$@" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from xgs_unpack import unpack
@@ -612,6 +614,9 @@ case "$MODE" in
     phase "files on the disk"
     HW=""; if [ -n "$EVIDENCE" ] && [ -s "$EVIDENCE/hardware.txt" ]; then cp -- "$EVIDENCE/hardware.txt" "$CASE/raw/hardware.txt"; HW="$CASE/raw/hardware.txt"; fi
     offline_collect "$TREE" "$HW" || RESULT=3
+    while IFS=$'\t' read -r name folder was _; do     # such as the one from before a reinstallation
+      [ "$was" != / ] || offline_collect "$TREE$folder" "" "$name" || RESULT=3
+    done < <(tail -n +2 "$CASE/disk/leftovers.tsv" 2>/dev/null)
     phase "free space and deleted files"
     CARGS=(); [ "$CARVE" -eq 1 ] || CARGS=(--no-carve)
     logged_to raw_search "$CASE/logs/disk_search.log" python3 -I "$DISK" search --case "$CASE" --work "$WORK" ${CARGS[@]+"${CARGS[@]}"} ${IOCARGS[@]+"${IOCARGS[@]}"} || RESULT=3
@@ -627,7 +632,7 @@ case "$MODE" in
   import)
     phase "recorded session"
     cp -- "$IMPORT" "$CASE/raw/session_output.log" || fail "cannot copy $IMPORT"
-    unpack_into_case "$CASE/raw/session_output.log"
+    unpack_into_case "$CASE/collected" "$CASE/raw/session_output.log"
     case $? in 0) ;; 3) RESULT=3 ;; *) fail "no collector output in $IMPORT" ;; esac ;;
 esac
 

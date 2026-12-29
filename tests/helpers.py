@@ -115,6 +115,9 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "B" * 43
 MODULES = ["ext4", "nf_conntrack", "xt_mark", "e1000e", "tun"]
 
 
+BOOT_FILES = ["/boot/grub/x86_64-efi/core.efi", "/efi/EFI/grub/grubx64.efi", "/efi/EFI/BOOT/BOOTX64.EFI"]
+
+
 def f_line(path, mode="755", uid=0, size=1000, mtime=OLD, kind="regular file"):
     return "%s|%s|0|%d|%d|%d|%s|%s" % (mode, uid, size, mtime, mtime, kind, path)
 
@@ -155,6 +158,8 @@ def clean():
         "kernel/params": ["tainted=0", "core_pattern=core", "modprobe=/sbin/modprobe"],
         "boot/dmi": ["sys_vendor=Sophos", "product_name=XGS2100", "product_serial=X21000TESTTEST1", "bios_vendor=AMI", "bios_version=1.10", "bios_date=03/14/2024"],
         "boot/efi": ["boot=uefi", "var SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 0600000000", "name PK-8be4df61-93ca-11d2-aa0d-00e098032b8c " + "b" * 64],
+        "boot/config": ["==> /boot/grub/grub.cfg <==", "set default=1", 'menuentry "SFLoader" {', "  linux /SFLoader quiet", "}",
+                        'menuentry "23_0_1_612" {', "  linux /23_0_1_612 quiet", "}"],
         "boot/disks": ["disk name=sda sectors=65536 lbs=512 removable=0 ro=0 bus=internal model=TEST SSD"],
         "boot/usb": ["usb port=usb1 id=1d6b:0002 classes=09 maker=Linux name=xHCI serial=0"],
         "access/accounts": ["==> /etc/passwd <==", "root:x:0:0:root:/root:/bin/sh", "admin:x:0:0:admin:/home/admin:/bin/menu", "nobody:x:65534:65534:nobody:/:/bin/false", ""],
@@ -171,8 +176,8 @@ def clean():
         "sophos/db_checks": ["--- telemetry post_MI", "", "--- CCCAdminIP", "127.0.0.1", "--- ha_aux_traffic", "0", "--- tables", "tbluser"],
         "sophos/db_accounts": ["--- tbladminuser (userid,username)", "3|admin"],
         "sophos/hotfix_files": ["present /conf/nest_hotfix_status = 340", "absent /static/up_mode_json_stamp"],
-        "files/list": [f_line(p) for p in files] + [f_line("/tmp/.s.PGSQL.5432", "777", kind="socket", size=0), f_line("/var/tslog/syslog.log", "644", mtime=NEW)],
-        "files/sha256": ["%064x  %s" % (i + 1, p) for i, p in enumerate(files)],
+        "files/list": [f_line(p) for p in files + BOOT_FILES] + [f_line("/tmp/.s.PGSQL.5432", "777", kind="socket", size=0), f_line("/var/tslog/syslog.log", "644", mtime=NEW)],
+        "files/sha256": ["%064x  %s" % (i + 1, p) for i, p in enumerate(files)] + ["%s  %s" % ("c" * 64, p) for p in BOOT_FILES],
         "files/types": ["elf\t/bin/busybox", "elf\t/usr/sbin/sshd", "elf\t/usr/bin/httpd"] + ["script:/bin/sh\t" + p for p in files if p.endswith(".sh")] + ["elf\t" + p for p in files if p.endswith(".so")],
         "files/suid": [f_line("/bin/ping", "4755")],
         "files/odd_names": [],
@@ -229,6 +234,9 @@ def infected():
         f_line("/usr/share/webconsole/x.jsp", "644", mtime=NEW))
     add("files/types", "elf\t/tmp/tool", "script:/bin/sh\t/tmp/.h.sh", "script:/bin/sh\t/tmp/job.sh", "script:/bin/sh\t/scripts/.part05.sh")
     add("files/sha256", "ec22c6e3537fcc0003bb73dd42f41ae077b2cb3ad9cdab295bca46dc91eac1e1  /usr/bin/found", "%064x  /home/.shell" % 2)
+    # one start program was replaced, and nothing starts another one
+    s["files/sha256"] = ["d" * 64 + "  " + x[66:] if x.endswith("/EFI/BOOT/BOOTX64.EFI") else x for x in s["files/sha256"]] + ["e" * 64 + "  /efi/EFI/iPXE/BOOTX64.EFI"]
+    add("files/list", f_line("/efi/EFI/iPXE/BOOTX64.EFI"), f_line("/sda_unlisted1/upper/scripts/check.sh"))
     add("files/suid", f_line("/home/.shell", "4755"), f_line("/var/x", "4755"))
     add("files/odd_names", "/dev/notadevice", "/usr/lib/.. /x")
     add("logs/listing", "lrwxrwxrwx 1 0 0 9 Dec 24 10:00 apache.log -> /dev/null")
@@ -237,7 +245,12 @@ def infected():
     return s
 
 
+LEFTOVERS = "name\tfolder\twas\tlast_written\tinstallation\tholds\n" \
+            "sda_unlisted1\t/sda_unlisted1/upper\t/\t2025-04-20 13:46 UTC\tearlier\tchanges\n" \
+            "sda_unlisted3\t/sda_unlisted3\t/var\t2025-04-20 13:46 UTC\tearlier\teverything\n"
 INFECTED_EXTRA = {
+    "disk/leftovers.tsv": LEFTOVERS,
+    "systems/sda_unlisted1/access/accounts.txt": "==> /etc/passwd <==\nroot:x:0:0:root:/root:/bin/sh\n",
     "pulled/index.tsv": "file\tpath_on_firewall\treason\tsize\tmode\tuid\tmtime\thash_on_firewall\tsha256_of_copy\tstate\n"
                         "001_x\t/proc/801/exe\tprogram of a suspicious process\t9\t755\t0\t1\t6455de74ae15071fa98f18cdbc3148c967755e69df7dee747bc31d0387751162\t"
                         + "0" * 64 + "\tfirst 5 bytes only\n",

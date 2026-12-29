@@ -2,17 +2,18 @@
 events and the state that a later comparison needs."""
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import os
 import re
 from collections import Counter, defaultdict
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from . import kb
 from . import parsers as P
 from .context import Context
 from .findings import (C_ACCESS, C_EVASION, C_FILES, C_FIRMWARE, C_HIDDEN, C_IOC, C_NET, C_PERSIST, C_PROC, C_SCANNER,
-                       C_VULN, Evidence)
+                       C_VULN, Evidence, Finding, Findings)
 from .util import MiB, iter_lines, read_text, sanitize, walk_files
 
 PULL_HINT = "The file is in pulled/ if it could be copied: check its hash, then have it examined."
@@ -66,6 +67,42 @@ def hidden_name(path: str) -> bool:
                and not x.startswith(".s.PGSQL.") for x in path.split("/"))
 
 
+def efi_place(path: str) -> str:
+    """Path of an EFI program inside its partition: /efi/EFI/BOOT/BOOTX64.EFI and \\EFI\\BOOT\\BOOTX64.EFI -> /efi/boot/bootx64.efi"""
+    p = "/" + path.replace("\\", "/").lower().lstrip("/")
+    return p[p.rfind("/efi/"):] if "/efi/" in p else p
+
+
+class Leftover(NamedTuple):
+    """A folder of the disk copy that is not where the firewall had it (from xgs_disk.py)."""
+    name: str
+    folder: str
+    was: str
+    written: str
+    earlier: bool           # last written before the file systems in use
+    changes: bool           # holds only what differs from a firmware image
+
+    def label(self) -> str:
+        return "%s (%s)" % ("Earlier installation" if self.earlier else "Changed system files" if self.changes else "Second system", self.name)
+
+
+class Labelled:
+    """Findings about a further system on the same disk. The title says so: they are not about the one in use."""
+    def __init__(self, f: Findings, x: Leftover):
+        self.f, self.x = f, x
+
+    def add(self, rule: str, severity: str, category: str, title: str, detail: str = "", subject: str = "", **kw) -> Finding:
+        when = "last written %s" % self.x.written if self.x.written != "-" else "date not known"
+        return self.f.add(rule, severity, category, "%s: %s" % (self.x.label(), title), ("%s Found in %s of the disk copy, %s." % (detail, self.x.folder, when)).strip(),
+                          subject=self.x.folder + subject if subject.startswith("/") else subject, **kw)
+
+    def note(self, area: str, status: str, detail: str = "") -> None:
+        self.f.note("%s: %s" % (self.x.label(), area), status, detail)
+
+    def error(self, area: str, exc: BaseException) -> None:
+        self.f.error("%s: %s" % (self.x.label(), area), exc)
+
+
 class Analyzer:
     def __init__(self, ctx: Context):
         self.ctx = ctx
@@ -79,16 +116,31 @@ class Analyzer:
         self.boot: Optional[dt.datetime] = None
         self.version: Optional[P.Version] = None
         self.fetch: Dict[str, Tuple[int, str]] = {}     # files worth copying from the firewall -> (rank, reason)
+        self.prefix = ""                                # folder of the system that is looked at, "" for the main one
+        self.left: List[Leftover] = []
+        self.systems: List[Leftover] = []               # those of them that are a system of their own
+        self.entries: List[Tuple[str, str]] = []        # UEFI boot entries that are switched on: (name, program)
 
     def want(self, path: str, why: str, rank: int = 1) -> None:
         """Remember a file that should be copied for a closer look (rank 0 = first)."""
+        path = self.prefix + path if path.startswith("/") else path
         if path.startswith("/") and "\n" not in path and rank < self.fetch.get(path, (9, ""))[0]:
             self.fetch[path] = (rank, why)
 
+    def place(self, path: str) -> str:
+        """Where the firewall had a file that the disk copy shows elsewhere: /sda_unlisted3/tmp/x -> /var/tmp/x"""
+        for x in self.left:
+            if path.startswith(x.folder + "/"):
+                return x.was.rstrip("/") + path[len(x.folder):]
+        return path
+
     def run(self) -> None:
-        for step in (self.setup, self.identity, self.hardware, self.coverage, self.processes, self.libraries, self.sockets, self.kernel,
-                     self.accounts, self.ssh, self.persistence, self.resolver, self.sophos, self.file_index, self.files, self.changed_files,
-                     self.copied, self.disk, self.logs, self.scanners):
+        self.steps(self.setup, self.identity, self.hardware, self.coverage, self.processes, self.libraries, self.sockets, self.kernel,
+                   self.accounts, self.ssh, self.persistence, self.resolver, self.sophos, self.file_index, self.boot_files, self.files,
+                   self.changed_files, self.other_systems, self.copied, self.disk, self.logs, self.scanners)
+
+    def steps(self, *steps: Callable[[], None]) -> None:
+        for step in steps:
             try:
                 step()
             except Exception as e:      # one unreadable section must not stop the others
@@ -97,6 +149,11 @@ class Analyzer:
     # ------------------------------------------------------------------ basics
     def setup(self) -> None:
         ctx = self.ctx
+        for line in read_text(ctx.p("disk/leftovers.tsv"), 1 * MiB).split("\n")[1:]:
+            c = line.split("\t")
+            if len(c) >= 6 and c[1].startswith("/"):
+                self.left.append(Leftover(c[0], c[1].rstrip("/"), c[2], c[3], c[4] == "earlier", c[5] == "changes"))
+        self.systems = [x for x in self.left if x.was == "/" and os.path.isfile(ctx.p("systems/%s/access/accounts.txt" % x.name))]
         self.procs = P.processes(ctx.sec("proc/processes"))
         self.fds = P.fds(ctx.sec("proc/fds"))
         for x in self.fds:
@@ -140,6 +197,7 @@ class Analyzer:
             v = P.find_version(text)
             if v and (self.version is None or (v.build and not self.version.build)):
                 self.version = v
+        self.version = self.version or P.menu_version(P.grub_menu(ctx.sec("boot/config")))      # a disk whose system files cannot be read
         dmi = P.kv(ctx.sec("boot/dmi"))
         d = ctx.device
         for key, name in (("sys_vendor", "vendor"), ("product_name", "model"), ("product_serial", "serial"), ("bios_vendor", "bios_vendor"),
@@ -212,6 +270,8 @@ class Analyzer:
                 o = P.efi_load_option(data)
                 entries.append("%s: %s%s%s" % (name, sanitize(o["description"], 80), " -> " + sanitize(o["path"], 120) if o["path"] else "",
                                                "" if o["active"] == "yes" else " (off)"))
+                if o["active"] == "yes":
+                    self.entries.append(("boot entry %s %s" % (name, sanitize(o["description"], 80)), o["path"]))
             elif name in ("SecureBoot", "SetupMode") and len(data) >= 5:
                 inv["UEFI " + name] = {"SecureBoot": ("off", "on"), "SetupMode": ("no", "yes: no platform key is set")}[name][data[4] & 1]
         if "boot=" in efi:
@@ -595,7 +655,7 @@ class Analyzer:
 
     def ssh(self) -> None:
         ctx, f = self.ctx, self.f
-        keys = P.ssh_keys(ctx.sec("access/ssh_keys"))
+        keys = [k for k in P.ssh_keys(ctx.sec("access/ssh_keys")) if not any(k.file.startswith(x.folder + "/") for x in self.systems)]
         for k in keys:
             label = "%s %s%s" % (k.kind, k.fingerprint, " (%s)" % k.comment if k.comment else "")
             if is_temp(k.file) or k.file.startswith("/dev/"):
@@ -730,7 +790,55 @@ class Analyzer:
         ctx.inventory["files hashed"] = str(n)
         if not n and ctx.sec("files/list", 4096).strip():
             f.note("file hashes", "missing", "no file of the firewall was hashed: known-bad files are only found by name")
-        ctx.state["files"] = {p: h for p, (h, _) in self.sha.items() if kb.in_dirs(p, kb.SYSTEM_DIRS)}
+        ctx.state["files"] = {p: h for p, (h, _) in self.sha.items() if kb.in_dirs(p, kb.SYSTEM_DIRS) or p.lower().endswith(".efi")}
+
+    def boot_files(self) -> None:
+        """What starts from this disk: GRUB's menu, and for each EFI program whether it is GRUB's own copy and what starts it."""
+        ctx, f = self.ctx, self.f
+        menu = P.grub_menu(ctx.sec("boot/config"))
+        if menu:
+            ctx.inventory["start menu"] = ["%s%s%s" % (sanitize(e.title, 80), ": " + sanitize(e.starts, 120) if e.starts else "", " (starts by itself)" if e.default else "")
+                                           for e in menu]
+        starts: Dict[str, List[str]] = defaultdict(list)
+        for who, path in self.entries + [("GRUB's menu, entry %s" % sanitize(e.title, 80), e.starts) for e in menu]:
+            starts[efi_place(path)].append(who)
+        own: Set[str] = set()
+        programs = []
+        for r in P.file_list(ctx.sec("files/list")):
+            if r.regular and r.path.lower().endswith(".efi"):
+                h = self.sha.get(r.path, ("",))[0]
+                if re.search(r"/grub2?/[^/]+-efi/(core|grub)\.efi$", r.path):
+                    own |= {h} - {""}
+                elif re.match(r"^/efi/[^/]+/[^/]+$", efi_place(r.path)):
+                    programs.append((r, efi_place(r.path), h))
+        same = [r.mtime for r, _, h in programs if h in own]
+        usual = max(same or [min([r.mtime for r, _, _ in programs] or [0])]) + 86400
+        known = "boot=uefi" in ctx.sec("boot/efi")
+        lines = []
+        for r, place, h in programs:
+            standard = re.match(r"^/efi/boot/boot(x64|ia32|aa64)\.efi$", place)
+            by = starts.get(place, []) + (["the machine itself when no boot entry fits (standard place)"] if standard else [])
+            lines.append("%s: %sstarted by %s" % (r.path, "GRUB, the same as its own copy in /boot; " if h in own else "", ", ".join(by) or "nothing on this disk"))
+            ev = [ctx.ev("files/list", r.line, "%s  size=%d  sha256 %s" % (self.day(r.mtime), r.size, h or "not known"))]
+            if own and h and h not in own and (standard or "grub" in base(place)):
+                f.add("BOOT-EFI", "MEDIUM" if same else "LOW", C_FIRMWARE, "Start program is not GRUB's own copy: %s" % r.path,
+                      "GRUB keeps a copy of what it installed in /boot, and this file differs from it. %s" % (
+                          "Another start program is still the same, so this one was replaced alone." if same else
+                          "Where the maker signed the start programs for Secure Boot, all of them differ."),
+                      subject=r.path, evidence=ev, attack=["T1542.003"], recommendation="Compare it with the same file of a clean firewall. " + PULL_HINT)
+                self.want(r.path, "start program that is not GRUB's own copy", 0)
+            elif not by and h not in own:
+                late = r.mtime > usual
+                f.add("BOOT-UNUSED", "LOW" if late else "INFO", C_FIRMWARE, "Start program that nothing starts: %s" % r.path,
+                      "%s, no entry in GRUB's menu, and not the standard place, so it does not run by itself. %s%s" % (
+                          "No boot entry of the machine" if known else "The boot entries of the machine are not known",
+                          "iPXE starts computers over the network. " if "ipxe" in place else "",
+                          "It was written later than the other start programs: find out who put it there." if late else
+                          "It is as old as the other start programs, so it most likely came with the installation."), subject=r.path, evidence=ev)
+                if late:
+                    self.want(r.path, "start program that nothing starts", 1)
+        if lines:
+            ctx.inventory["start programs (EFI)"] = lines
 
     def files(self) -> None:
         ctx, f = self.ctx, self.f
@@ -745,7 +853,8 @@ class Analyzer:
             path, name = r.path, base(r.path)
             kind = self.types.get(path, ("", 0))[0]
             ev = [ctx.ev("files/list", r.line, "%o uid=%s size=%d changed %s" % (max(r.mode, 0), r.uid, r.size, self.day(r.mtime)))]
-            for k, value in (("file_path", path), ("file_name", name)):
+            place = self.place(path)
+            for k, value in (("file_path", place), ("file_name", name)):
                 refs = ctx.iocs.match_exact(k, value)
                 if refs:
                     f.add("FILE-NAME-IOC", ctx.ioc_severity(refs), C_IOC, "File with a known-bad name: %s" % path, "Source: %s" % "; ".join(refs),
@@ -758,7 +867,7 @@ class Analyzer:
                 paths.add(path)
             if not r.regular:
                 continue
-            if is_temp(path):
+            if is_temp(place):
                 if kind == "elf" or name.endswith((".so", ".ko")):
                     f.add("FILE-TEMP-ELF", "HIGH" if hidden_name(path) else "MEDIUM", C_FILES, "Program file in a temporary folder: %s" % path,
                           "Size %d, last changed %s." % (r.size, self.day(r.mtime)), subject=path, evidence=ev, attack=["T1105"], recommendation=PULL_HINT)
@@ -789,11 +898,12 @@ class Analyzer:
         suid = []
         for r in P.file_list(ctx.sec("files/suid")):
             suid.append(r.path)
+            place = self.place(r.path)
             ev = [ctx.ev("files/suid", r.line, "%o uid=%s %s" % (max(r.mode, 0), r.uid, r.path))]
             h, n_before = self.sha.get(r.path, ("",))[0], len(f)
-            if r.uid == "0" and r.mode & 0o4000 and h and h in shells and base(r.path) != "busybox" and not r.path.startswith(("/bin/", "/sbin/", "/usr/")):
+            if r.uid == "0" and r.mode & 0o4000 and h and h in shells and base(r.path) != "busybox" and not place.startswith(("/bin/", "/sbin/", "/usr/")):
                 f.add("SUID-SHELL", "HIGH", C_PERSIST, "Copy of the shell that gives anyone full control: %s" % r.path, "", subject=r.path, evidence=ev, attack=["T1548.001"])
-            elif is_temp(r.path) or hidden_name(r.path) or r.path.startswith(("/dev/", "/var/", "/root/", "/home/")):
+            elif is_temp(place) or hidden_name(place) or place.startswith(("/dev/", "/var/", "/root/", "/home/")):
                 f.add("SUID-ODD", "HIGH" if r.uid == "0" else "MEDIUM", C_PERSIST, "Program with special rights in an unusual place: %s" % r.path, "",
                       subject=r.path, evidence=ev, attack=["T1548.001"], recommendation=PULL_HINT)
             if len(f) > n_before:
@@ -863,6 +973,50 @@ class Analyzer:
                   "with a clean firewall (--baseline)." % self.day(usual)[:10], subject=d,
                   evidence=[ctx.ev("files/list", r.line, "%s  %s" % (self.day(r.mtime), r.path)) for r in items], attack=["T1505.003"])
         ctx.inventory["program files in system folders"] = "%d, nearly all from before %s" % (len(rows), self.day(usual)[:10])
+
+    def other_systems(self) -> None:
+        """Further systems on the disk, such as the one from before a reinstallation: the same checks of accounts, keys and
+        start scripts. Where only the changes against a firmware image are left, a file that is not there is unchanged."""
+        ctx, f = self.ctx, self.f
+        changed: Dict[str, List[P.FileRec]] = {x.name: [] for x in self.systems if x.changes}
+        if changed:
+            folders = [(x.folder + "/", changed[x.name]) for x in self.systems if x.changes]
+            for r in P.file_list(ctx.sec("files/list")):
+                for folder, found in folders:
+                    if r.path.startswith(folder):
+                        found.append(r)
+        for x in self.systems:
+            sub = copy.copy(ctx)
+            sub.base, sub.inventory, sub.state, sub.device = "systems/" + x.name, {}, {}, {}
+            sub.f = Labelled(f, x)
+            a = Analyzer(sub)
+            a.fetch, a.prefix = self.fetch, x.folder
+            a.steps(a.accounts, a.ssh, a.persistence, a.resolver)
+            rows = changed.get(x.name, [])
+            about = ["last written %s" % x.written] if x.written != "-" else []
+            if x.changes:
+                about.append("holds only what differs from its firmware image: %d files" % len(rows))
+            v = P.find_version(sub.sec("device/identity"))
+            if v:
+                about.append("firmware: %s" % v.text)
+            for what, none in (("accounts with a shell", "as in the firmware image, /etc/passwd was not changed" if x.changes else "none found"),
+                               ("SSH keys", "none"), ("scheduled jobs", "none changed" if x.changes else "none found")):
+                found = sub.inventory.get(what)
+                about += ["%s: %s" % (what, y) for y in found] if isinstance(found, list) and found else ["%s: %s" % (what, none)]
+            starts = [r for r in rows if re.match(r"^/etc/(init\.d/|rc|inittab$)", self.place(r.path))]
+            programs = [r for r in rows if r.regular and kb.in_dirs(self.place(r.path), kb.SYSTEM_DIRS) and (
+                self.types.get(r.path, ("",))[0] or r.path.lower().endswith(kb.CODE_EXT))]
+            gone = [r for r in rows if r.ftype.startswith("character") and not self.place(r.path).startswith("/dev/")]     # how an overlay marks a deleted file
+            for what, some in (("start scripts", starts), ("programs", programs), ("deleted", gone)):
+                about += ["%s: %s  %s" % (what, self.day(r.mtime), self.place(r.path)) for r in some[:40]] if some else ["%s: none changed" % what] if x.changes and what != "deleted" else []
+            ctx.inventory[x.label()] = about
+            some = sorted({r.path: r for r in starts + programs}.values(), key=lambda r: -r.mtime)
+            if some:
+                sub.f.add("SYS-CHANGED", "LOW", C_FILES, "%d program file(s) or start script(s) changed or added after the installation" % len(some),
+                          "The firmware is a fixed image. Each of these files was put over it later, by a hotfix or by someone. Look at the ones you cannot explain.",
+                          evidence=[ctx.ev("files/list", r.line, "%s  %s" % (self.day(r.mtime), r.path)) for r in some], attack=["T1505.003"])
+            f.note(x.label(), "ok", "its accounts, SSH keys, start scripts and scheduled jobs were checked%s" % (
+                "; only what differs from its firmware image is on the disk" if x.changes else ""))
 
     def program_messages(self, path: str) -> str:
         """The programs whose messages fill the copy of /dev/kmsg, or "" if it holds anything else."""
@@ -973,9 +1127,9 @@ class Analyzer:
             if by["used"]:
                 title, why = "Known-bad value in use on the raw disk", "In %d of them a command or a link uses it. Free space holds remains of deleted files" % len(by["used"])
             elif by["listed"]:
-                level, title = "INFO", "Known-bad value in a block list or check"
-                why = "%d of them are lists or searches meant to find or block it, as Sophos's own updates bring them%s. Nothing here uses it" % (
-                    len(by["listed"]), "; %d hold only the value, as the database of such a list does" % len(by["alone"]) if by["alone"] else "")
+                level, title = "INFO", "Block list or check, not an infection"
+                why = "In %d of them it is part of a list or a search meant to find or block it, as Sophos's own updates bring them%s. Nothing here uses it" % (
+                    len(by["listed"]), "; in %d only the value is there, as in the database of such a list" % len(by["alone"]) if by["alone"] else "")
             else:
                 level, title = {"CRITICAL": "HIGH"}.get(level, "MEDIUM"), "Known-bad value found on the raw disk"
                 why = "Only the value is there, without a command that uses it: the database of a block list looks like this, and so does a program that contains it. Look at the file"

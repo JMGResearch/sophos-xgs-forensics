@@ -343,6 +343,7 @@ def hidden_disk(tree, image, work):
     """A disk with 4096-byte sectors and a partition table that lists only the boot and the EFI partition.
     /conf looks encrypted. The rest of an older, larger /var lies in the free space
     of the file systems in use. The only indicators are in a check and a block list, as a vendor ships them.
+    At the end lies what an earlier installation had changed against its firmware image.
     The power was cut: /var was not closed properly, and the journal of / holds a copy of its header."""
     os.makedirs(work)
 
@@ -385,13 +386,17 @@ def hidden_disk(tree, image, work):
            ("boot", ext("boot", folder("p_boot", ["boot/grub", "boot/kernel"]), 16, "/boot")),
            ("efi", bytes(8 << 20)),
            ("var", ext("var", folder("p_var", ["var/" + n for n in os.listdir(os.path.join(tree, "var"))], [("db/atp.db", base)]), 32, "/var"))]
-    root_fs, var_fs = bytearray(new[1][1]), bytearray(new[-1][1])
+    new.append(("april", ext("april", folder("p_april", files=[
+        ("upper/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nhelper:x:0:0:made up:/root:/bin/sh\n"), ("upper/etc/shadow", b"root:$6$x$x:1::::::\nhelper:!:1::::::\n"),
+        ("upper/root/.ssh/authorized_keys", ssh_key("april", "old@example").encode()), ("upper/scripts/system/check.sh", check), ("work/work/x", b"")]),
+        8, "/", OLD, OLD + 100 * 86400)))
+    root_fs, var_fs = bytearray(new[1][1]), bytearray(new[-2][1])
     copy = int(sh("debugfs", "-R", "bmap <8> 9", os.path.join(work, "root.img")).split()[0]) << 12
     root_fs[copy:copy + 8192] = root_fs[:4096] + file_entry()
     root_fs[copy + 1024 + 96] |= 0x80                       # 64-bit block numbers
     root_fs[copy + 1024 + 254:copy + 1024 + 256] = struct.pack("<H", 64)
     var_fs[1024 + 96] |= 4                                  # the journal was not written back
-    new[1], new[-1] = ("root", bytes(root_fs)), ("var", bytes(var_fs))
+    new[1], new[-2] = ("root", bytes(root_fs)), ("var", bytes(var_fs))
     start, at = 204 * 4096, {}
     for name, blob in new:
         at[name] = (start, len(blob))

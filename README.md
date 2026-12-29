@@ -102,7 +102,9 @@ sudo bash xgs_forensic.sh --image sda.img -c CASE1_disk   # an image you already
 
 File systems that the partition table does not mention are searched for and opened too (`disk/partitions.tsv`). What could not be read is listed in `disk/unread_areas.tsv`.
 
-Every Sophos Firewall holds block lists and checks with the addresses and names of past attacks. A known-bad value on the raw disk is therefore rated by the text around it: CRITICAL if a command or link uses it, INFO if it stands in such a list.
+If an earlier installation is still on the disk, its accounts, SSH keys, start scripts and scheduled jobs are checked as well (`systems/`). Those findings begin with "Earlier installation", so that nobody takes them for the system in use. Often only the files that differ from the firmware image are left of it: a file that is not there was never changed.
+
+Every Sophos Firewall holds block lists and checks with the addresses and names of past attacks. A known-bad value on the raw disk is therefore rated by the text around it: CRITICAL if a command or link uses it, INFO ("Block list or check, not an infection") if it stands in such a list.
 
 The stick also carries this toolkit in its `toolkit` folder, in the version it was built with; the case is always saved on the computer, not on the stick. The script checks the copy against its hash, opens it read-only, builds the firewall's folder tree, runs the same collector on it, searches every sector for indicators, recovers deleted programs and scripts from free space, and scans everything with YARA and ClamAV.
 
@@ -121,10 +123,11 @@ Other sources: `--root DIR` for a drive that is already mounted, `--import FILE`
 - **Sophos database:** commands hidden in stored settings, the Asnarök telemetry entry, the `cybersupport` account of an earlier attack. The administrators are listed for you to review.
 - **Files:** hidden twins of scripts, programs in temporary folders, SUID files, fresh changes in system folders, hashes and names of known malware.
 - **Logs:** commands in web requests, SSH logins from public addresses, logs that lead to `/dev/null`.
-- **Firmware:** version against fixed vulnerabilities (CVE-2022-1040, CVE-2022-3236, CVE-2024-12727 and later ones), UEFI volumes, boot areas.
+- **Start programs:** each EFI program against GRUB's own copy in `/boot`, what starts it, and programs that nothing starts.
+- **Firmware:** version (from the start menu if the system files cannot be read) against fixed vulnerabilities (CVE-2022-1040, CVE-2022-3236, CVE-2024-12727 and later ones), UEFI volumes, boot areas.
 - **`--baseline`:** every difference from an earlier case or a clean firewall with the same version. This is the strongest check for changed system files and firmware, so keep a case of a clean one.
 
-Severity: CRITICAL is a match with published malware. HIGH fits an intruder but can have a harmless reason. MEDIUM needs a look. LOW is context.
+Severity: CRITICAL is a match with published malware. HIGH fits an intruder but can have a harmless reason. MEDIUM needs a look. LOW is context. INFO is no sign of an attack.
 
 ## Case folder
 
@@ -134,6 +137,7 @@ CASE1/
   analysis/     report.html  findings.txt  findings.json  timeline.csv  observables.csv  state.json
                 (with --baseline also baseline_compare.txt)
   collected/    one text file per area (processes, network, files, logs ...)
+  systems/      the same for an earlier or second system on the disk: accounts, SSH keys, start scripts
   pulled/       copies of suspicious files, with index.tsv
   carved/       recovered deleted files, with index.tsv
   disk/         partitions.tsv  raw_hits.tsv  unread_areas.tsv  signatures.tsv  evidence.txt  verify.txt

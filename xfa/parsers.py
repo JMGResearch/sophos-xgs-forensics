@@ -350,6 +350,48 @@ def find_version(text: str) -> Optional[Version]:
     return best
 
 
+# ------------------------------------------------------------------ start menu
+class MenuEntry(NamedTuple):
+    title: str
+    starts: str            # kernel or program
+    default: bool          # starts by itself
+    line: int
+
+
+def grub_menu(text: str) -> List[MenuEntry]:
+    """Entries of GRUB's start menu, from the files shown in boot/config."""
+    out: List[MenuEntry] = []
+    for b in blocks(text):
+        default, found = "0", []
+        for n, line in enumerate(b.lines, b.line):
+            m = re.match(r"""^\s*menuentry\s+(?:"([^"]*)"|'([^']*)'|([^\s{]+))""", line)
+            if m:
+                found.append([m.group(1) or m.group(2) or m.group(3) or "", "", n])
+                continue
+            m = re.match(r"""^\s*set\s+default=["']?([^"'\s]+)""", line)
+            if m and not found:
+                default = m.group(1)
+            m = re.match(r"^\s*(?:linux(?:16|efi)?|kernel|chainloader)\s+(\S+)", line)
+            if m and found and not found[-1][1]:
+                found[-1][1] = m.group(1)
+        out += [MenuEntry(t, s, default in (str(i), t), n) for i, (t, s, n) in enumerate(found)]
+    return out
+
+
+def menu_version(menu: List[MenuEntry]) -> Optional[Version]:
+    """The firmware that a start menu names, such as "21_5_1_261": the entry that starts by itself, else the newest."""
+    best = None
+    for e in menu:
+        m = re.search(r"(?<!\d)(\d{2})_(\d{1,2})_(\d{1,2})_(\d{1,4})(?!\d)", e.title)
+        if m:
+            a, b, c = (int(x) for x in m.groups()[:3])
+            v = Version(a, b, c, m.group(4), "SFOS %d.%d.%d %s-Build%s" % (a, b, c, "MR-%d" % c if c else "GA", m.group(4)))
+            if e.default:
+                return v
+            best = max(best or v, v, key=lambda x: (x.major, x.minor, x.mr, int(x.build)))
+    return best
+
+
 # ------------------------------------------------------------------ UEFI
 def efi_load_option(data: bytes) -> Dict[str, str]:
     """Boot#### variable (4 bytes of attributes, then EFI_LOAD_OPTION): description and file path."""

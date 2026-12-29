@@ -15,6 +15,7 @@ from .util import DeviceClock, MiB, iso, parse_case_info, parse_utc, read_text, 
 class Context:
     def __init__(self, case: str, iocs: IOCSet, findings: Findings, opts: Optional[Dict] = None):
         self.case = os.path.realpath(case)
+        self.base = "collected"     # folder of the sections; a further system on the same disk has its own
         self.iocs = iocs
         self.f = findings
         self.opts = dict(opts or {})
@@ -38,8 +39,8 @@ class Context:
         return os.path.join(self.case, rel)
 
     def rel(self, section: str) -> str:
-        """collected/ file of a section"""
-        return "collected/%s.txt" % section
+        """File of a section, seen from the case folder"""
+        return "%s/%s.txt" % (self.base, section)
 
     def has(self, section: str) -> bool:
         return os.path.isfile(self.p(self.rel(section)))
