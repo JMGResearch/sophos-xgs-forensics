@@ -1,4 +1,5 @@
 """Command lines, safety checks and portability of the shell scripts."""
+import concurrent.futures
 import os
 import re
 import shutil
@@ -135,6 +136,41 @@ class ScriptTests(H.TempCase):
             self.assertLessEqual({b"/root/start.sh", b"/root/zero.sh"}, set(found), sh)
             self.assertIn([b"zero@test"], [line[2:] for line in out["access/ssh_keys"]], sh)
             self.assertFalse([f for f in found if f.startswith((b"/bin/", b"/etc/way_out"))], sh)
+
+    @unittest.skipUnless(fakefw.able(), "needs root, namespaces and busybox")
+    def test_trimmed_tools(self):
+        """A shell without "command", a find or xargs that cannot end names with a zero byte, and further options
+        missing: the lists of files stay complete."""
+        few = "-print0|'!'|-size|-perm|-path|-prune|-maxdepth"
+        limited = {"few": "#!/bin/sh\nfor a; do case $a in (%s) echo \"find: unrecognized: $a\" >&2; exit 1 ;; esac; done\nexec busybox find \"$@\"\n" % few,
+                   "find": "#!/bin/sh\nfor a; do [ \"$a\" != -print0 ] || { echo 'find: unrecognized: -print0' >&2; exit 1; }; done\nexec busybox find \"$@\"\n",
+                   "xargs": "#!/bin/sh\ncase $1 in -0) echo \"xargs: invalid option -- '0'\" >&2; exit 1 ;; esac\nexec busybox xargs \"$@\"\n", "": None, "none": None}
+
+        def collect(kind):
+            tree = fakefw.build(os.path.join(self.tmp, "fw_" + kind), True)
+            tree.file("scripts/two  words $x `y` 'z' \\n.sh", "#!/bin/sh\nLD_PRELOAD=/usr/lib/a.so /bin/true\n", 0o4755)
+            if kind:
+                tool = tree.p("bin/" + {"none": "xargs", "few": "find"}.get(kind, kind))
+                os.unlink(tool)
+            if limited[kind]:
+                tree.file(os.path.relpath(tool, tree.root), limited[kind], 0o755)
+            script = ("command() { echo 'sh: command: not found' >&2; return 127; }\n" if kind else "") + text(COLLECT)
+            out = {}
+            for mode in ("quick", "full"):
+                data = fakefw.in_firewall(tree.root, script, ["XC_NONCE=abcdefgh", "XC_MODE=" + mode, "XC_LOGS=none"])
+                for k, s in Parser("abcdefgh").feed(data):
+                    if k == "section":
+                        self.assertEqual(s.state, "ok", s.name)
+                    if k == "section" and s.name in ("files/list", "files/sha256", "files/types", "files/suid", "files/links", "persist/preload"):
+                        lines = [re.sub(r"^((?:[^|]*\|){4})\d+\|\d+\|", r"\1", x) for x in s.data.decode("utf-8", "replace").split("\n")]        # without the dates
+                        out[mode + " " + s.name] = sorted(x for x in lines if not re.search(r"/bin/(find|xargs)\b|/proc/", x))
+            return out
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            got = dict(zip(limited, pool.map(collect, limited)))
+        self.assertGreater(len(got[""]["quick files/list"]), 100)
+        self.assertIn("two  words", "\n".join(got[""]["quick files/suid"]))
+        for kind in limited:
+            self.assertEqual({k for k in got[""] if got[""][k] != got[kind].get(k)}, set(), kind)
 
     def test_collector_writes_nothing_and_names_no_mount_point(self):
         tree = fakefw.build(os.path.join(self.tmp, "fw2"), True).root if shutil.which("busybox") else self.tmp

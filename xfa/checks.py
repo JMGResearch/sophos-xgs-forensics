@@ -172,6 +172,10 @@ class Analyzer:
                 len(rows), ", damaged on the way: %s" % ", ".join(r[0] for r in bad[:10]) if bad else "",
                 ", cut off: %s" % ", ".join(r[0] for r in cut[:10]) if cut else ""))
         offline = ctx.mode in ("disk", "root")
+        plain = sum(len(r) == 4 and r[3] == "not hashed" for r in rows)
+        if plain and not offline:
+            f.note("transfer check", "partial", "%d sections arrived without a hash, because the collector found no usable hash program on the "
+                                                "firewall: damage on the way would go unnoticed" % plain)
         for sec, what in kb.AREAS.items():
             if ctx.has(sec) and ctx.sec(sec, 4096).strip():
                 continue
@@ -182,6 +186,8 @@ class Analyzer:
             f.note("running system", "skipped", "a disk copy holds no processes, connections, kernel modules or memory: "
                                                "only a collection from the running firewall shows those")
         else:
+            if not ctx.sec("files/list", 4096).strip():
+                f.note("system files", "missing", "the list of files is empty: programs, start scripts and web pages on the firewall were not checked")
             tool = ctx.sec("device/collector")
             if re.search(r"^uid=(?!0$)\d+", tool, re.M):
                 f.note("permissions", "partial", "the collector did not run as root: files, sockets and processes of others are missing")
@@ -277,7 +283,13 @@ class Analyzer:
             start = self.boot + dt.timedelta(seconds=p.start / 100) if self.boot and p.start else None
             if exe:
                 ctx.event(start, "processes", "process started", p.name(), "pid %d, program %s" % (p.pid, p.exe), ctx.rel("proc/processes"), p.line)
-            if exe.startswith("/memfd:"):
+            sensor = self.own_sensor(p)
+            if sensor:
+                f.add("PROC-MEMFD", "LOW", C_PROC, "Helper of Sophos's own sensor runs from memory: %s" % p.name(),
+                      "SFOS 22 has Sophos's Linux sensor built in. That sensor (%s, process %d) started this program from an anonymous memory file (%s). "
+                      "Somebody who controls the firewall could imitate this: on another firewall of the same version the program should have the same hash."
+                      % (sensor.exe, sensor.pid, exe), subject=exe, evidence=ev, attack=["T1620"], recommendation=PULL_HINT)
+            elif exe.startswith("/memfd:"):
                 f.add("PROC-MEMFD", "HIGH", C_PROC, "Program running from memory only: %s" % p.name(),
                       "The process was started from an anonymous memory file (%s), so nothing of it is on the disk." % exe,
                       subject=exe, evidence=ev, attack=["T1620"], recommendation=PULL_HINT)
@@ -312,9 +324,26 @@ class Analyzer:
         ctx.inventory["processes"] = "%d, of which %d with a program file" % (len(procs), sum(bool(p.exe) for p in procs.values()))
         ctx.state["programs"] = sorted({p.exe_path for p in procs.values() if p.exe})
 
+    def own_sensor(self, p: P.Proc) -> Optional[P.Proc]:
+        """The process of Sophos's Linux sensor that started this helper from memory. The name of the memory
+        file alone is not enough: the process has to descend from the sensor as well."""
+        m = re.match(r"/memfd:/?sophos-subprocess-(\d+)-exec\d+$", p.exe_path)
+        sensor = self.procs.get(int(m.group(1))) if m else None
+        if not sensor or not re.match(r"(/usr)?/s?bin/sophoslinuxsensor$", sensor.exe):
+            return None
+        up, seen = p, set()
+        while up and up.pid not in seen:
+            if up.ppid == sensor.pid:
+                return sensor
+            seen.add(up.pid)
+            up = self.procs.get(up.ppid)
+        return None
+
     def libraries(self) -> None:
         """Preloaded and oddly placed libraries."""
         ctx, f = self.ctx, self.f
+        listed = {r.path for r in P.file_list(ctx.sec("files/list"))}
+        fetched = set()
 
         def odd(path: str) -> bool:
             return is_temp(path) or hidden_name(path) or path.startswith(("/dev/", "/root/", "/home/", "/var/", "/proc/"))
@@ -331,7 +360,10 @@ class Analyzer:
                   "%s has %s set. The Pygmy Goat backdoor was loaded into the SSH server this way; some vendors use it for harmless purposes."
                   % (who, name), subject=value, evidence=[ctx.ev("proc/ld_env", n, line)], attack=["T1574.006"], recommendation=PULL_HINT)
             for x in re.split(r"[:\s]+", value):
-                self.want(x, "library that is loaded first", 0 if sev == "HIGH" else 2)
+                # a program in a container has a root folder of its own: the library is only found there
+                if x.startswith("/") and x not in fetched:
+                    self.want(x if x in listed or not p else "/proc/%d/root%s" % (p.pid, x), "library that is loaded first", 0 if sev == "HIGH" else 2)
+                fetched.add(x)
         for b in P.blocks(ctx.sec("persist/preload")):
             if base(b.path) != "ld.so.preload":
                 continue
@@ -696,6 +728,8 @@ class Analyzer:
                           "%s %s. Source: %s" % (hit[0].upper(), h, "; ".join(hit[2])), subject=path, evidence=[ctx.ev(sec, line, h)], recommendation=PULL_HINT)
                     self.want(path, "known-bad hash", 0)
         ctx.inventory["files hashed"] = str(n)
+        if not n and ctx.sec("files/list", 4096).strip():
+            f.note("file hashes", "missing", "no file of the firewall was hashed: known-bad files are only found by name")
         ctx.state["files"] = {p: h for p, (h, _) in self.sha.items() if kb.in_dirs(p, kb.SYSTEM_DIRS)}
 
     def files(self) -> None:
@@ -769,7 +803,13 @@ class Analyzer:
             ctx.state["suid"] = sorted(suid)
         odd = []
         for n, line in enumerate(ctx.sec("files/odd_names").split("\n"), 1):
-            if line.startswith("/dev/") and not line.startswith("/dev/shm/"):
+            log = self.program_messages(line)
+            if log:
+                f.add("FILE-DEV", "LOW", C_HIDDEN, "Program messages in an ordinary file: %s" % line,
+                      "The copy holds only messages of %s. A program that writes here before the device for kernel messages exists creates an ordinary file." % log,
+                      subject=line, evidence=[ctx.ev("files/odd_names", n, line)], attack=["T1564.001"])
+                self.want(line, "ordinary file among the device files", 1)
+            elif line.startswith("/dev/") and not line.startswith("/dev/shm/"):
                 f.add("FILE-DEV", "MEDIUM", C_HIDDEN, "Ordinary file among the device files: %s" % line, "/dev should only hold devices.", subject=line,
                       evidence=[ctx.ev("files/odd_names", n, line)], attack=["T1564.001"], recommendation=PULL_HINT)
                 self.want(line, "ordinary file among the device files", 1)
@@ -823,6 +863,20 @@ class Analyzer:
                   "with a clean firewall (--baseline)." % self.day(usual)[:10], subject=d,
                   evidence=[ctx.ev("files/list", r.line, "%s  %s" % (self.day(r.mtime), r.path)) for r in items], attack=["T1505.003"])
         ctx.inventory["program files in system folders"] = "%d, nearly all from before %s" % (len(rows), self.day(usual)[:10])
+
+    def program_messages(self, path: str) -> str:
+        """The programs whose messages fill the copy of /dev/kmsg, or "" if it holds anything else."""
+        if path != "/dev/kmsg":
+            return ""
+        for line in read_text(self.ctx.p("pulled/index.tsv"), 16 * MiB).split("\n")[1:]:
+            c = line.split("\t")
+            if len(c) < 10 or c[1] != path or not c[0]:
+                continue
+            rows = read_text(self.ctx.p("pulled/" + os.path.basename(c[0])), 16 * MiB).split("\n")[:-1]        # the last line can be cut off
+            found = [re.match(r"<\d{1,3}>([\w./-]{1,40})(?:\[\d+\])?: ", row) for row in rows]
+            if rows and all(found):
+                return ", ".join(sorted({m.group(1) for m in found if m})[:5])
+        return ""
 
     def copied(self) -> None:
         """Files copied from the firewall. For a program that was deleted while it runs, or that only

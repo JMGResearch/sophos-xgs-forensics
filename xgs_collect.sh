@@ -34,7 +34,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.3
+XC_VER=1.1.4
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -61,14 +61,14 @@ exec 3>&1
 renice -n 19 -p $$ >/dev/null 2>&1
 
 # ------------------------------------------------------------------ tools on this build
-xc_have() { command -v "$1" >/dev/null 2>&1; }
+# Builds of BusyBox differ, and firewalls have trimmed ones: what a tool can do is tried out, not looked up.
+# Not "command -v": not every BusyBox shell has it.
+xc_have() { type "$1" >/dev/null 2>&1; }
 
 XC_SUM=
-for xc_i in sha256sum md5sum; do
-  if xc_have "$xc_i"; then XC_SUM=$xc_i; break; fi
-done
-# With the output going to a regular file, reopening it would truncate it: skip the running hash.
-if [ -f /proc/self/fd/3 ] || ! xc_have tee; then XC_LIVEHASH=0; else XC_LIVEHASH=1; fi
+if [ "$(printf ab | sha256sum 2>/dev/null | cut -c1-8)" = fb8e20fc ]; then XC_SUM=sha256sum
+elif [ "$(printf ab | md5sum 2>/dev/null | cut -c1-8)" = 187ef443 ]; then XC_SUM=md5sum
+fi
 
 XC_ENC=none
 if [ "$(printf ab | base64 2>/dev/null)" = 'YWI=' ]; then XC_ENC=b64
@@ -78,16 +78,59 @@ elif [ "$(printf ab | hexdump -v -e '1/1 "%02x"' 2>/dev/null)" = 6162 ]; then XC
 fi
 
 # timeout(1) takes its seconds differently in older BusyBox builds
+XC_TO=1
 if timeout 1 true >/dev/null 2>&1; then
   xc_to() { timeout "$@"; }
 elif timeout -t 1 true >/dev/null 2>&1; then
   xc_to() { xc_s=$1; shift; timeout -t "$xc_s" "$@"; }
 else
   xc_to() { shift; "$@"; }
+  XC_TO=0
+fi
+
+# The running hash opens the output a second time. Not for a regular file, which that would truncate. On a serial
+# line without "clocal" opening waits for the other side, maybe forever: there only with a time limit.
+XC_LIVEHASH=0
+if [ -n "$XC_SUM" ] && [ ! -f /proc/self/fd/3 ]; then
+  case "$(readlink /proc/self/fd/3 2>/dev/null) $(stty -a <&3 2>/dev/null)" in
+    /dev/pts/* | pipe:* | *" clocal"*) xc_i=1 ;;
+    *) xc_i=$XC_TO ;;
+  esac
+  [ "$xc_i" = 1 ] && xc_to 5 tee /proc/self/fd/3 </dev/null >/dev/null 2>&1 && XC_LIVEHASH=1
 fi
 
 XC_STAT=0
 [ "$(stat -c '%u' / 2>/dev/null)" = 0 ] && XC_STAT=1
+
+# File names are passed on with a zero byte at the end. Some builds of find or xargs cannot do that: then it
+# is one name per line, and xc_args does the work of xargs.
+XC_NUL=0 XC_P0=-print
+# XC_FIND=0: find lacks an option used below, so stat and awk select the files (xc_find)
+XC_FIND=1
+if [ "$XC_STAT" = 1 ]; then
+  for xc_i in '! -type d' '-size -9k' '-perm -0' '-path /proc/version' '-prune' '-maxdepth 1'; do
+    # shellcheck disable=SC2086
+    [ "$(find /proc/version $xc_i -print 2>/dev/null)" = /proc/version ] || XC_FIND=0
+  done
+fi
+[ "$XC_FIND" = 1 ] && [ "$(find /proc/version -print0 2>/dev/null | xargs -0 -r -n 9 echo 2>/dev/null)" = /proc/version ] && XC_NUL=1 XC_P0=-print0
+# xc_args N CMD ARG... : run CMD on the names from stdin, at most N at a time
+xc_args() {
+  xc_an=$1; shift
+  if [ "$XC_NUL" = 1 ]; then xargs -0 -r -n "$xc_an" "$@"; return; fi
+  xc_ac=$#; xc_an=$((xc_an + xc_ac))
+  while IFS= read -r xc_a; do
+    set -- "$@" "$xc_a"
+    [ $# -ge "$xc_an" ] || continue
+    "$@" </dev/null
+    xc_ai=0                     # keep the command, drop the names
+    while [ "$xc_ai" -lt "$xc_an" ]; do
+      [ "$xc_ai" -ge "$xc_ac" ] || set -- "$@" "$1"
+      shift; xc_ai=$((xc_ai + 1))
+    done
+  done
+  [ $# -eq "$xc_ac" ] || "$@" </dev/null
+}
 
 # ------------------------------------------------------------------ output framing
 # xc_emit NAME ENCODING CMD... : run CMD and send its output as one section. The hash at the end
@@ -153,10 +196,10 @@ xc_with() {
   for xc_m in "$@"; do
     [ -d "$XC_ROOT/$xc_m" ] && xc_own "$XC_ROOT/$xc_m" || continue
     {
-      find "$XC_ROOT/$xc_m/" $XC_XDEV -type f -print0
+      find "$XC_ROOT/$xc_m/" $XC_XDEV -type f $XC_P0
       # file systems mounted further down
-      [ -n "$XC_ROOT" ] || xc_roots | grep "^/$xc_m/" | while IFS= read -r xc_r; do find "$xc_r" $XC_XDEV -type f -print0; done
-    } 2>/dev/null | xc_to 60 xargs -0 -r grep -lE "$xc_pat" 2>/dev/null
+      [ -n "$XC_ROOT" ] || xc_roots | grep "^/$xc_m/" | while IFS= read -r xc_r; do find "$xc_r" $XC_XDEV -type f $XC_P0; done
+    } 2>/dev/null | if [ "$XC_NUL" = 1 ]; then xc_to 60 xargs -0 -r grep -lE "$xc_pat"; else xc_args 100 grep -lE "$xc_pat"; fi 2>/dev/null
   done
 }
 # Is it a compiled program? Text files are not told apart by zero bytes: a shell ignores those, so a
@@ -166,10 +209,14 @@ xc_elf() { [ "$(head -c 4 <"$1" | tr -d '\177')" = ELF ]; }
 # ------------------------------------------------------------------ device
 xc_when() { date -u '+%Y-%m-%dT%H:%M:%SZ'; date; cat /proc/uptime; }
 xc_self() {
-  printf 'collector=%s\nmode=%s\nlogs=%s\nhash=%s\nencoding=%s\nstat_format=%s\nuid=%s\n' \
-    "$XC_VER" "$XC_MODE" "$XC_LOGS" "${XC_SUM:-none}" "$XC_ENC" "$XC_STAT" "$(id -u)"
+  printf 'collector=%s\nmode=%s\nlogs=%s\nhash=%s\nsections_hashed=%s\nencoding=%s\nstat_format=%s\nfind_complete=%s\nfile_names=%s\nuid=%s\n' \
+    "$XC_VER" "$XC_MODE" "$XC_LOGS" "${XC_SUM:-none}" "$XC_LIVEHASH" "$XC_ENC" "$XC_STAT" "$XC_FIND" "${XC_P0#-}" "$(id -u)"
+  for xc_i in '! -type d' '-size -9k' '-perm -0' '-path /proc/version' '-prune' '-maxdepth 1' '-print0'; do
+    # shellcheck disable=SC2086
+    find /proc/version $xc_i >/dev/null 2>&1 || printf 'find lacks %s\n' "$xc_i"
+  done
   for xc_i in awk find xargs stat sha256sum md5sum sha1sum tee base64 openssl gzip timeout ps netstat ss ip lsmod psql service showfw iptables-save conntrack dmesg fdisk; do
-    if xc_have "$xc_i"; then printf 'tool %s=%s\n' "$xc_i" "$(command -v "$xc_i")"; else printf 'tool %s=missing\n' "$xc_i"; fi
+    if xc_have "$xc_i"; then printf 'tool %s=%s\n' "$xc_i" "$(type "$xc_i" 2>/dev/null | sed 's/^.* is //;q')"; else printf 'tool %s=missing\n' "$xc_i"; fi
   done
   busybox 2>/dev/null | head -n 1
 }
@@ -315,7 +362,7 @@ xc_logins() { who; echo '--- last'; last 2>/dev/null | head -n 200; }
 xc_cron() {
   if [ -z "$XC_ROOT" ]; then echo '--- crontab -l'; crontab -l; fi
   for xc_m in etc var/spool var/cron conf static scripts; do
-    [ -d "$XC_ROOT/$xc_m" ] && find "$XC_ROOT/$xc_m" -type f -path '*cron*' -size -129k 2>/dev/null
+    [ -d "$XC_ROOT/$xc_m" ] && find "$XC_ROOT/$xc_m" -type f 2>/dev/null | grep "^$XC_RE/.*cron"
   done | grep -v '\.log' | sort -u | head -n 150 | while IFS= read -r xc_f; do xc_show "$xc_f"; done
 }
 xc_init() {
@@ -469,56 +516,82 @@ xc_overview() {
 }
 # Folders looked at in quick mode
 xc_quickdirs() {
-  for xc_i in bin sbin lib lib64 usr/bin usr/sbin usr/lib usr/lib64 usr/libexec usr/share/jetty scripts etc tmp var/tmp dev/shm run root boot; do
-    [ -d "$XC_ROOT/$xc_i" ] && [ ! -L "$XC_ROOT/$xc_i" ] && printf '%s\n' "$XC_ROOT/$xc_i"
-  done
+  for xc_i in bin sbin lib lib64 libexec usr/bin usr/sbin usr/lib usr/lib64 usr/libexec usr/share/jetty scripts etc tmp var/tmp dev/shm run root boot; do
+    [ -d "$XC_ROOT/$xc_i" ] || continue
+    if [ ! -L "$XC_ROOT/$xc_i" ]; then printf '%s\n' "$XC_ROOT/$xc_i"
+    elif [ -z "$XC_ROOT" ]; then readlink -f "/$xc_i"; fi
+  done | awk '!s[$0]++'
 }
-xc_stat0() {   # reads NUL-separated names
+xc_stat0() {   # reads the names as $XC_P0 writes them
   if [ "$XC_STAT" = 1 ]; then
-    xargs -0 -r stat -c '%a|%u|%g|%s|%Y|%Z|%F|%n' 2>/dev/null
+    xc_args 100 stat -c '%a|%u|%g|%s|%Y|%Z|%F|%n' 2>/dev/null
   else
     tr '\000' '\n' | sed 's/^/?|?|?|?|?|?|?|/'
   fi
 }
+# xc_find KIND DIR : names of the files below DIR, the way $XC_P0 writes them. Kinds: any (all but folders),
+# top (the same, two levels deep), link, hash (small enough to hash, without /var), var (/var without logs,
+# reports and database), suid.
 # shellcheck disable=SC2086
+xc_find() {
+  if [ "$XC_FIND" = 1 ]; then
+    case $1 in
+      any)  find "$2" $XC_XDEV ! -type d $XC_P0 ;;
+      top)  find "$2" $XC_XDEV -maxdepth 2 ! -type d $XC_P0 ;;
+      link) find "$2" $XC_XDEV -type l $XC_P0 ;;
+      hash) find "$2" $XC_XDEV -path "$XC_ROOT/var" -prune -o -type f -size "-${XC_HASH_KB}k" $XC_P0 ;;
+      var)  find "$2" $XC_XDEV -type f -size -4097k ! -name '*.log' ! -name '*.gz' ! -path '*/base/*' ! -path '*/pg_*' $XC_P0 ;;
+      suid) find "$2" $XC_XDEV -type f \( -perm -4000 -o -perm -2000 \) $XC_P0 ;;
+    esac 2>/dev/null
+    return
+  fi
+  find "$2" $XC_XDEV 2>/dev/null | xc_args 100 stat -c '%F|%s|%a|%n' 2>/dev/null |
+    awk -F'|' -v kind="$1" -v base="$2" -v var="$XC_ROOT/var" -v kb="$XC_HASH_KB" '
+      { name = substr($0, length($1) + length($2) + length($3) + 4); file = $1 ~ /^regular/; below = substr(name, length(base) + 1); ok = 0 }
+      kind == "any"  { ok = $1 != "directory" }
+      kind == "top"  { ok = $1 != "directory" && gsub("/", "/", below) <= 2 }
+      kind == "link" { ok = $1 == "symbolic link" }
+      kind == "hash" { ok = file && $2 <= (kb - 1) * 1024 && (index(base "/", var "/") == 1 || index(name, var "/") != 1) }
+      kind == "var"  { ok = file && $2 <= 4194304 && name !~ /\.(log|gz)$|\/base\/|\/pg_/ }
+      kind == "suid" { ok = file && $3 ~ /^[2-7][0-7][0-7][0-7]$/ }
+      ok { print name }'
+}
 xc_list() {
   if [ "$XC_MODE" = quick ]; then
-    xc_quickdirs | while IFS= read -r xc_m; do find "$xc_m" $XC_XDEV ! -type d -print0 2>/dev/null | xc_stat0; done
-    find "$XC_ROOT/var" $XC_XDEV -maxdepth 2 ! -type d -print0 2>/dev/null | xc_stat0
+    xc_quickdirs | while IFS= read -r xc_m; do xc_find any "$xc_m" | xc_stat0; done
+    xc_find top "$XC_ROOT/var" | xc_stat0
   else
-    xc_roots | while IFS= read -r xc_m; do find "$xc_m" $XC_XDEV ! -type d -print0 2>/dev/null | xc_stat0; done
+    xc_roots | while IFS= read -r xc_m; do xc_find any "$xc_m" | xc_stat0; done
   fi | xc_path | head -n "$XC_MAX_FILES"
 }
-# shellcheck disable=SC2086
 xc_links() {
   xc_roots | while IFS= read -r xc_m; do
     case $xc_m in "$XC_ROOT"/var | "$XC_ROOT"/var/*) continue ;; esac
-    find "$xc_m" $XC_XDEV -type l -print0 2>/dev/null | QUOTING_STYLE=shell-escape-always xargs -0 -r stat -c '%N' 2>/dev/null
+    xc_find link "$xc_m" | { export QUOTING_STYLE=shell-escape-always; xc_args 100 stat -c '%N' 2>/dev/null; }
   done | xc_path | head -n 50000
 }
-# Files to hash, NUL-separated. /var also holds logs, reports and the database: large and
+# Files to hash. /var also holds logs, reports and the database: large and
 # constantly changing files there are left out (the listing still shows them).
-# shellcheck disable=SC2086
 xc_hashfind() {
   if [ "$XC_MODE" = quick ]; then
-    xc_quickdirs | while IFS= read -r xc_m; do find "$xc_m" $XC_XDEV -type f -size "-${XC_HASH_KB}k" -print0 2>/dev/null; done
+    xc_quickdirs | while IFS= read -r xc_m; do xc_find hash "$xc_m"; done
     return 0
   fi
   xc_roots | while IFS= read -r xc_m; do
     case $xc_m in
       "$XC_ROOT"/var | "$XC_ROOT"/var/*) ;;
-      *) find "$xc_m" $XC_XDEV -path "$XC_ROOT/var" -prune -o -type f -size "-${XC_HASH_KB}k" -print0 2>/dev/null
+      *) xc_find hash "$xc_m"
          # /var is walked here only when it is not a file system of its own
          if [ "$xc_m" != "${XC_ROOT:-/}" ] || [ ! -d "$XC_ROOT/var" ] || xc_roots | grep -qx "$XC_ROOT/var"; then continue; fi
          xc_m=$XC_ROOT/var ;;
     esac
-    find "$xc_m" $XC_XDEV -type f -size -4097k ! -name '*.log' ! -name '*.gz' ! -path '*/base/*' ! -path '*/pg_*' -print0 2>/dev/null
+    xc_find var "$xc_m"
   done
 }
-xc_hash() { xc_have "$1" || { echo "$1 not found"; return 127; }; xc_hashfind | xargs -0 -r "$1" 2>/dev/null | xc_path | head -n "$XC_MAX_FILES"; }
+xc_hash() { "$1" </dev/null >/dev/null 2>&1 || { echo "$1 not found"; return 127; }; xc_hashfind | xc_args 100 "$1" 2>/dev/null | xc_path | head -n "$XC_MAX_FILES"; }
 # First bytes of every hashed file, reduced to a type: ELF, script (with interpreter), zip, class
 xc_magic() {
-  xc_hashfind | xargs -0 -r -n 100 head -c 60 /dev/null 2>/dev/null | awk '
+  xc_hashfind | xc_args 100 head -c 60 /dev/null 2>/dev/null | awk '
     /^==> .* <==$/ { f = substr($0, 5, length($0) - 8); next }
     f != "" {
       if (index($0, "\177ELF") == 1) print "elf\t" f
@@ -528,17 +601,17 @@ xc_magic() {
       f = ""
     }' | xc_path | head -n "$XC_MAX_FILES"
 }
-# shellcheck disable=SC2086
 xc_suid() {
   xc_roots | while IFS= read -r xc_m; do
-    find "$xc_m" $XC_XDEV -type f \( -perm -4000 -o -perm -2000 \) -print0 2>/dev/null | xc_stat0
+    xc_find suid "$xc_m" | xc_stat0
   done | xc_path
 }
 # shellcheck disable=SC2086
 xc_oddnames() {
   xc_roots | while IFS= read -r xc_m; do
     find "$xc_m" $XC_XDEV \( -name '* ' -o -name ' *' -o -name '...*' -o -name '.. *' \) 2>/dev/null
-    find "$xc_m" $XC_XDEV -name "*[[:cntrl:]]*" -print0 2>/dev/null | tr '\n\000' '?\n'
+    if [ "$XC_NUL" = 1 ]; then find "$xc_m" $XC_XDEV -name "*[[:cntrl:]]*" -print0 2>/dev/null | tr '\n\000' '?\n'
+    else find "$xc_m" $XC_XDEV -name "*[[:cntrl:]]*" 2>/dev/null; fi
   done | xc_path0
   [ -n "$XC_ROOT" ] || find /dev -xdev -type f 2>/dev/null
 }

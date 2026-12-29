@@ -181,16 +181,18 @@ class Findings:
         if self.unread:
             return ("FILES NOT EXAMINED, TEXT FOUND: no file of the firewall could be read from this copy, so the findings rest only on "
                     "text found on the raw disk. Review them, and keep the firewall isolated until its files were examined.")
+        partly = any(n["area"] == "system files" and n["status"] == "missing" for n in self.coverage)
+        more = " Only part of the firewall could be examined: check the coverage notes." if partly else ""
         if c["CRITICAL"]:
             return ("KNOWN-BAD INDICATOR MATCHED: treat the firewall as compromised until proven otherwise. Keep this "
-                    "case folder, isolate the firewall, and contact Sophos Support or an incident response team.")
+                    "case folder, isolate the firewall, and contact Sophos Support or an incident response team." + more)
         if c["HIGH"]:
             return ("HIGH-RISK INDICATORS: some findings fit a backdoor or an intruder, but each can also have a "
-                    "harmless explanation. Review every HIGH finding and its evidence.")
+                    "harmless explanation. Review every HIGH finding and its evidence." + more)
         if c["MEDIUM"]:
-            return "INDICATORS WORTH REVIEW: nothing clearly malicious, but some findings need a closer look."
-        if any(n["area"] == "system files" and n["status"] == "missing" for n in self.coverage):
-            return ("ONLY PARTLY EXAMINED: nothing known to be bad in the files that could be read, but the firewall's system files (programs, "
-                    "accounts, start scripts) are not among them. This does not prove the firewall is clean: check the coverage notes.")
+            return "INDICATORS WORTH REVIEW: nothing clearly malicious, but some findings need a closer look." + more
+        if partly:
+            return ("ONLY PARTLY EXAMINED: nothing known to be bad in the files that could be read, but the firewall's system files (such as "
+                    "programs and start scripts) are not among them. This does not prove the firewall is clean: check the coverage notes.")
         return ("NO KNOWN INDICATORS FOUND. This does not prove the firewall is clean: check the coverage notes for "
                 "what could not be examined.")

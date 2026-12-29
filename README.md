@@ -54,11 +54,11 @@ chmod +x *.sh *.py
 ./xgs_forensic.sh --console /dev/ttyUSB0 -c CASE1                  # serial console, 38400 baud
 ```
 
-You type the password yourself; it goes straight to the firewall and is not recorded. The script then picks 5 (Device Management) and 3 (Advanced Shell), types the collector into a shell variable, checks its hash and runs it. It never types anything until it recognizes the menu or a shell prompt.
+You type the password yourself; it goes straight to the firewall and is not recorded. The script then picks 5 (Device Management) and 3 (Advanced Shell), types the collector into a shell variable, checks its hash and runs it. It never types anything until it recognizes the menu or a shell prompt. Over a console it logs out again at the end (Exit in both menus), so that no open session stays behind; you do not have to type anything.
 
-- Ctrl-C stops and keeps what has arrived. Ctrl-T starts at a prompt the script does not recognize. `--manual-menu` leaves the menu to you.
+- Ctrl-C stops and keeps what has arrived. Ctrl-T starts at a prompt the script does not recognize. `--manual-menu` leaves the menus and the logout to you.
 - Suspicious files are copied for a closer look, including programs that were deleted while they still run. `--get PATH` adds your own, `--no-pull` switches this off.
-- Over a console the default is `--quick`, with 64 KiB of each log and files cut at 512 KiB (the hash of the whole file is recorded anyway). Expect very roughly 20 to 30 minutes at 38400 baud.
+- Over a console the default is `--quick`, with 64 KiB of each log and files cut at 512 KiB (the hash of the whole file is recorded anyway). Expect very roughly 30 to 45 minutes at 38400 baud. SSH takes a few minutes and collects more.
 - Messages that the firewall prints in between do no harm: every part carries a hash, and a damaged part is asked for again.
 - For the console give the device itself, or a command such as `--console "picocom -b 38400 /dev/ttyUSB0"`. `screen` and `minicom` redraw the text and do not work.
 - High availability: collect both nodes.

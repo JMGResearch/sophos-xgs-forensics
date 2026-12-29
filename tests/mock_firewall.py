@@ -4,7 +4,8 @@ numbered menus, and "Advanced Shell" (BusyBox ash, or dash). Used by the tests o
 
 Environment: MOCK_LOG (what was typed at the menus), MOCK_SHELL (command for the shell), MOCK_PROMPT,
 MOCK_MENU=other (a menu without the known entries), MOCK_NOISE=1 (system messages land on top of the first
-menu and the shell prompt)."""
+menu, the shell prompt and the menu after the shell), MOCK_CONSOLE=1 (after Exit the next login is asked for,
+as on a serial console), MOCK_EXIT=other (no entry called Exit)."""
 import os
 import signal
 import subprocess
@@ -82,17 +83,21 @@ def main():
         n = ask("\x1b[2J\x1b[H\x1b]0;evil title\x07" + (OTHER if os.environ.get("MOCK_MENU") == "other" else MAIN))
         log("main " + n)
         if n == "0":
+            if os.environ.get("MOCK_CONSOLE"):
+                log("login " + ask("\nPassword: ", echo=False))
             print("bye")
             return
-        if n != "5":
-            continue
-        n = ask(DEVICE)
-        log("device " + n)
-        if n == "3":
-            env = dict(os.environ, PS1=os.environ.get("MOCK_PROMPT", "XGS2100_RL01_SFOS 21.0.0 GA-Build169# "), HISTFILE="/dev/null")
-            noise("sleep 1; echo '[  123.789] made-up message of a program'")
-            subprocess.call(os.environ.get("MOCK_SHELL", "busybox ash").split(), env=env)
-            os.tcsetpgrp(0, os.getpgrp())       # the shell, in a PID namespace of its own, cannot give the terminal back
+        while n == "5":                         # this menu stays until 0
+            choice = ask(DEVICE.replace("Exit", "Leave") if os.environ.get("MOCK_EXIT") else DEVICE)
+            log("device " + choice)
+            if choice == "0":
+                break
+            if choice == "3":
+                env = dict(os.environ, PS1=os.environ.get("MOCK_PROMPT", "XGS2100_RL01_SFOS 21.0.0 GA-Build169# "), HISTFILE="/dev/null")
+                noise("sleep 1; echo '[  123.789] made-up message of a program'")
+                subprocess.call(os.environ.get("MOCK_SHELL", "busybox ash").split(), env=env)
+                os.tcsetpgrp(0, os.getpgrp())   # the shell, in a PID namespace of its own, cannot give the terminal back
+                noise("sleep 0.4; echo '[  124.000] made-up message at the end'")
 
 
 if __name__ == "__main__":

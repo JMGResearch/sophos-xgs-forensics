@@ -20,7 +20,7 @@
 set -uo pipefail
 umask 077
 
-SCRIPT_VERSION="1.1.1"
+SCRIPT_VERSION="1.1.2"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""

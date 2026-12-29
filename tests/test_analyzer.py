@@ -8,6 +8,8 @@ import fakefw
 import helpers as H
 from xfa import kb
 from xfa import parsers as P
+from xfa import triage
+from xfa.iocs import IOCSet
 
 
 def all_rules():
@@ -99,9 +101,46 @@ class CaseTests(H.TempCase):
         notes = {c["area"]: (c["status"], c["detail"]) for c in res["coverage"]}
         self.assertEqual(notes["processes"][0], "missing")
         self.assertEqual(notes["file list"][0], "missing")
+        self.assertEqual(notes["system files"][0], "missing")
+        self.assertRegex(res["verdict"], "ONLY PARTLY EXAMINED|Only part of the firewall")
         self.assertEqual(notes["missing security fixes"][0], "missing")
         self.assertIn("proc/fds.txt", notes["collected sections"][1])
         self.assertIn("connection lost", notes["collection"][1])
+
+    def test_helpers_of_sophos_own_sensor(self):
+        s = H.clean()
+        new = [(860, 1, "/bin/sophoslinuxsensor"), (861, 860, "/memfd:/sophos-subprocess-860-exec1 (deleted)"),
+               (862, 861, "/memfd:/sophos-subprocess-860-exec2 (deleted)"),
+               (863, 1, "/memfd:/sophos-subprocess-860-exec3 (deleted)"),           # only the name fits
+               (864, 720, "/memfd:/sophos-subprocess-720-exec1 (deleted)"),         # started by another program
+               (865, 860, "/memfd:/other (deleted)")]
+        s["proc/processes"] += [H.proc(pid, ppid, exe, "x%d" % pid, "x%d" % pid) for pid, ppid, exe in new]
+        for sec in ("proc/ps_before", "proc/ps_after"):
+            s[sec] = list(s[sec]) + ["%5d root 1 S x" % pid for pid, _, _ in new]
+        s["proc/ld_env"] = ["720\tLD_PRELOAD=/lib/in_container.so", "730\tLD_PRELOAD=/lib/in_container.so"]
+        res, folder = self.case("sensor", s)
+        got = {f["subject"][7:]: f["severity"] for f in res["findings"] if f["rule"] == "PROC-MEMFD"}
+        self.assertEqual(got, {"/sophos-subprocess-860-exec1": "LOW", "/sophos-subprocess-860-exec2": "LOW", "/sophos-subprocess-860-exec3": "HIGH",
+                               "/sophos-subprocess-720-exec1": "HIGH", "/other": "HIGH"})
+        wanted = [p for p, _ in triage.choose(os.path.join(self.tmp, "sensor"), IOCSet())]
+        self.assertEqual([p for p in wanted if "in_container" in p], ["/proc/720/root/lib/in_container.so"])
+
+    def test_messages_in_an_ordinary_file(self):
+        """udevd starts before /dev/kmsg exists and so creates an ordinary file. Anything else in it stays suspicious."""
+        index = "file\tpath_on_firewall\treason\tsize\tmode\tuid\tmtime\thash_on_firewall\tsha256_of_copy\tstate\n001_dev_kmsg\t/dev/kmsg\tx\t9\t600\t0\t1\t\t\tcomplete\n"
+        log = "<31>udevd[71]: seq 12 queued, 'add' 'module'\n<30>made-up: started\n"
+        s = H.clean()
+        s["files/odd_names"] = ["/dev/kmsg"]
+        for name, copy, want in (("log", log + "<31>ud", "LOW"), ("other", log + "made-up data\n" + log, "MEDIUM"), ("empty", "", "MEDIUM")):
+            res, _ = self.case("kmsg_" + name, s, extra={"pulled/index.tsv": index, "pulled/001_dev_kmsg": copy})
+            self.assertEqual([f["severity"] for f in res["findings"] if f["rule"] == "FILE-DEV"], [want], name)
+
+    def test_missing_hashes_are_reported(self):
+        s = H.clean()
+        s["files/sha256"] = ["sha256sum not found"]
+        res, _ = self.case("nohash", s, extra={"collected/sections.tsv": "section\tbytes\texit_code\ttransfer\nproc/fds.txt\t10\t0\tnot hashed\n"})
+        notes = {c["area"]: c["status"] for c in res["coverage"]}
+        self.assertEqual((notes["file hashes"], notes["transfer check"]), ("missing", "partial"))
 
     def test_garbage_does_not_stop_the_analysis(self):
         s = {k: "\x00\xff|||\t\t\t\n==> <==\n==> x <==\n--- \n" * 50 for k in H.clean()}

@@ -49,6 +49,8 @@ from xgs_unpack import Parser, Store  # noqa: E402
 COLLECTOR = os.path.join(HERE, "xgs_collect.sh")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])")
 MENU = re.compile(r"(?im)^[ \t]*(\d{1,2})[.)]?[ \t]+(Device Management|Advanced Shell)\b")
+EXIT = re.compile(r"(?im)^[ \t]*(\d{1,2})[.)]?[ \t]+(?:Exit|Log ?out)[ \t]*$")
+LOGIN = re.compile(r"(?im)^[^\n]{0,80}\b(?:password|login|user ?name)[ \t]*:[ \t]*$")
 ASKS_NUMBER = re.compile(r"(?i)\b(select|enter|choose)\b.*(menu|number|option|choice).*:\s*$")
 PROMPT = re.compile(r"^(?=.*[A-Za-z0-9~/])[^\n]{0,200}[#$]\s*$")
 RAW_PIECE = 32      # MiB asked for at a time
@@ -264,6 +266,8 @@ class Session:
         if self.state != "login":
             if CTRL_C in keys and self.state == "collect":
                 raise Stopped("stopped by the user")
+            if CTRL_Q in keys and self.state == "leave":
+                self.quit = True
             return
         if CTRL_T in keys:
             self.force = True
@@ -508,7 +512,8 @@ class Session:
             budget -= len(data.data)
             here = (hashlib.sha256 if len(there) != 32 else hashlib.md5)(data.data).hexdigest()
             state = data.state if data.state not in ("ok", "not hashed") else "complete" if here == there else \
-                "first %d bytes only" % len(data.data) if f.get("size", "").isdigit() and int(f["size"]) > len(data.data) else "changed while it was read"
+                "first %d bytes only" % len(data.data) if f.get("size", "").isdigit() and int(f["size"]) > len(data.data) else \
+                "changed while it was read" if there else "complete, but the firewall gave no hash to compare it with"
             rows.append((name, path, why, f.get("size", len(data.data)), f.get("mode", ""), f.get("uid", ""), f.get("mtime", ""), there,
                          hashlib.sha256(data.data).hexdigest(), state))
         with open(os.path.join(folder, "index.tsv"), "w", encoding="utf-8", errors="surrogateescape") as fh:
@@ -589,27 +594,74 @@ class Session:
 
     # ------------------------------------------------------------ end
     def hand_back(self, finished: bool) -> None:
-        """Serial console: leave the shell and let the user log out, so that no open session stays behind."""
+        """Serial console: leave the shell and log out, so that no open session stays behind."""
         self.state = "leave"
         if finished:
             self.link.out += b"QUIT\n"
-        else:
-            self.link.out[:] = CTRL_C       # drops the rest of the collector: the prompt must never get it as commands
+            self.expect(re.escape(self.mark) + rb"END", 15)
+        for _ in range(0 if finished else 4):
+            # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
+            # switching the terminal it only counts as text, so it is repeated until the shell answers.
+            self.link.out[:] = CTRL_C
             self.expect(rb"(?!)", 1)
             self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
-        self.expect(re.escape(self.mark) + rb"END", 15)
+            if self.expect(re.escape(self.mark) + rb"END", 4):
+                break
         self.type_line("stty echo opost;unset S;exit")
+        tried = not self.a.manual_menu
+        if tried and self.log_out():
+            self.say("Logged out of the firewall. The console cable is no longer needed.")
+            return
+        if self.quit:
+            return
         if not self.isatty:
             end = time.monotonic() + 1
             while time.monotonic() < end:
                 self.pump()
             return
-        self.say("Log out of the firewall now, then press Ctrl-] to close.\n" + "-" * 78)
-        self.state, self.quit = "login", False
+        self.say("Please log out of the firewall yourself: 0 (Exit) in each menu. When it asks for a password you are\n"
+                 "logged out. Do not type it, press Ctrl-] to close.\n" + "-" * 78)
+        self.state = "login"
+        if tried:
+            self.show(self.screen[-2000:].replace("\n", "\r\n").encode("utf-8", "replace"))
         while not self.quit:
             data = self.pump()
             if data:
                 self.show(data)
+
+    def log_out(self) -> bool:
+        """Choose Exit in each menu until the firewall asks for a login again. Types nothing but the number
+        in front of the word Exit, and only when a menu asks for a number."""
+        self.say("Logging out of the firewall. Ctrl-]: skip.")
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self.screen, picks, enters = "", 0, 0
+        self.last = time.monotonic()
+        end = self.last + 60
+        while time.monotonic() < end and not self.quit:
+            try:
+                data = self.pump()
+            except Closed:
+                return True
+            self.screen = (self.screen + ANSI.sub("", dec.decode(data)).replace("\r", ""))[-20000:]
+            quiet = time.monotonic() - self.last
+            if quiet < 0.8 or self.link.out:
+                continue
+            items = EXIT.findall(self.screen)
+            if items and ASKS_NUMBER.search(self.screen.rstrip("\n").rsplit("\n", 1)[-1].strip()):
+                if picks == 4:
+                    return False
+                picks += 1
+                self.screen, self.last = "", time.monotonic()
+                self.type_line(items[-1], items[-1] + " (Exit)")
+            elif not items and LOGIN.search(self.screen):
+                return True
+            elif items and quiet > 3 and enters < 3:        # a message of the system sits on top of the menu
+                enters += 1
+                self.last = time.monotonic()
+                self.type_line("", "(Enter)")
+            elif quiet > 12:
+                return False
+        return False
 
     def save_info(self) -> None:
         self.info["sections"] = len(self.store.rows)

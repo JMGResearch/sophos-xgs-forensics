@@ -44,7 +44,12 @@ class SessionTests(H.TempCase):
             "cut": dict(source=relay("cut", 60000), args=quick),
             "stop": dict(source=H.MOCK, args=quick, steps=[H.PASSWORD, ("Shell reached", b"")], stop=b"\x03"),
             "term": dict(source=H.MOCK, args=quick, stop=signal.SIGTERM),
-            "terminal": dict(source=H.MOCK, args=quick, terminal=True, steps=[H.PASSWORD, ("then press Ctrl-]", b""), ("Select Menu Number", b"0\r"), ("bye", b"\x1d")]),
+            "terminal": dict(source=H.MOCK, args=quick, terminal=True, env={"MOCK_CONSOLE": "1"}),
+            "leave": dict(source=H.MOCK, args=quick + ["--manual-menu"], terminal=True, env={"MOCK_CONSOLE": "1"}, steps=[
+                H.PASSWORD, ("Select Menu Number", b"5\r"), ("Select Menu Number", b"3\r"), ("press Ctrl-]", b""), ("Select Menu Number", b"0\r"),
+                ("Select Menu Number", b"0\r"), ("Password: ", b"\x1d")]),
+            "no_exit": dict(source=H.MOCK, args=quick, terminal=True, env={"MOCK_CONSOLE": "1", "MOCK_EXIT": "other"}, steps=[
+                H.PASSWORD, ("press Ctrl-]", b""), ("Leave", b""), ("Select Menu Number", b"0\r"), ("Main Menu", b"\x1d")]),
             "odd_prompt": dict(source=H.MOCK, args=quick, env={"MOCK_PROMPT": "firewall> "}, steps=[H.PASSWORD, ("firewall> ", b"\x14")]),
             "by_hand": dict(source=H.MOCK, args=quick + ["--manual-menu"], steps=[H.PASSWORD, ("Select Menu Number", b"5\r"), ("Select Menu Number", b"3\r")]),
             "noise": dict(source=relay("noise", 40000), args=["--get", "/etc/version"], env={"MOCK_NOISE": "1"}),
@@ -114,7 +119,7 @@ class SessionTests(H.TempCase):
     def test_console(self):
         self.assertComplete("console")
         with open(os.path.join(self.tmp, "console.menu")) as fh:
-            self.assertEqual(fh.read().split("\n")[:2], ["main 5", "device 3"])
+            self.assertEqual(fh.read().split("\n"), ["main 5", "device 3", "device 0", "main 0", ""])
         rows = [r.split("\t") for r in self.read("console", "pulled/index.tsv").splitlines()]
         got = {r[1]: r for r in rows[1:]}
         self.assertEqual((got["/etc/version"][9], got["/etc/version"][7]), ("complete", got["/etc/version"][8]))
@@ -150,15 +155,31 @@ class SessionTests(H.TempCase):
         self.assertIn("did not arrive unchanged, trying again more slowly", self.runs["loss"].text)
         self.assertComplete("loss")
 
-    def test_hand_over_on_a_terminal(self):
+    def menus(self, name):
+        with open(os.path.join(self.tmp, name + ".menu")) as fh:
+            return fh.read().split("\n")
+
+    def test_logs_out_by_itself(self):
+        """Exit in both menus, nothing typed when the firewall asks for the next login, and no key needed from the user."""
         run = self.runs["terminal"]
         self.assertComplete("terminal")
-        self.assertEqual(run.unsent, [])
+        self.assertIn(b"Logged out of the firewall", run.out)
         self.assertEqual(run.before, run.after, "the terminal was not restored")
         self.assertNotIn(b"evil title", run.out)        # nothing from the firewall may drive the user's terminal
-        self.assertIn(b"Main Menu", run.out)
-        with open(os.path.join(self.tmp, "terminal.menu")) as fh:
-            self.assertEqual(fh.read().split("\n"), ["main 5", "device 3", "main 0", ""])
+        self.assertEqual(self.menus("terminal"), ["main 5", "device 3", "device 0", "main 0", ""])
+        # also with a system message on top of the menu, and after an early stop
+        self.assertEqual([n for n in self.menus("noise") if not n.endswith(" ")][-3:], ["device 0", "main 0", ""])
+        self.assertEqual(self.menus("stop")[-3:], ["device 0", "main 0", ""])
+
+    def test_the_user_logs_out(self):
+        """With --manual-menu, or when a menu has no Exit: the tool types no number and says what to do."""
+        for name, menus in (("leave", ["main 5", "device 3", "device 0", "main 0", ""]), ("no_exit", ["main 5", "device 3", "device 0", ""])):
+            run = self.runs[name]
+            self.assertComplete(name)
+            self.assertEqual(run.unsent, [], name)
+            self.assertEqual(run.before, run.after, name)
+            self.assertEqual(self.menus(name), menus)
+            self.assertNotIn("(Exit)", self.read(name, "logs/session_typed.txt"))
 
     def test_prompt_and_menu_by_hand(self):
         self.assertComplete("odd_prompt")
@@ -200,7 +221,8 @@ class SessionTests(H.TempCase):
         self.assertIn(self.info("stop_early")["prompt"], shown)
         self.assertNotIn("not found", shown)
         self.assertNotIn("xc_", shown)
-        self.assertLess(run.seconds, 20)
+        self.assertIn("(Exit)", self.read("stop_early", "logs/session_typed.txt"))
+        self.assertLess(run.seconds, 20, self.read("stop_early", "logs/session_typed.txt"))
 
     def test_failures_type_nothing(self):
         for name in ("password", "other_menu", "no_program"):
