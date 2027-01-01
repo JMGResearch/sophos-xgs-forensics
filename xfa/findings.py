@@ -183,6 +183,12 @@ class Findings:
                     "text found on the raw disk. Review them, and keep the firewall isolated until its files were examined.")
         partly = any(n["area"] == "system files" and n["status"] == "missing" for n in self.coverage)
         more = " Only part of the firewall could be examined: check the coverage notes." if partly else ""
+        ended = next((n["detail"] for n in self.coverage if n["area"] == "collection" and n["status"] == "partial"), "")
+        if partly and ended:
+            more = " The collection ended early, so only part of the firewall was examined: run it again."
+        if partly and ended and not c["CRITICAL"] + c["HIGH"]:
+            return ("NOT FINISHED: %s. Most of the firewall was not examined, so this report does not say whether the firewall was "
+                    "compromised. Run the collection again." % ended)
         if c["CRITICAL"]:
             return ("KNOWN-BAD INDICATOR MATCHED: treat the firewall as compromised until proven otherwise. Keep this "
                     "case folder, isolate the firewall, and contact Sophos Support or an incident response team." + more)

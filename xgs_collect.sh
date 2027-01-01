@@ -35,7 +35,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.6
+XC_VER=1.1.7
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -146,7 +146,11 @@ xc_stop() {
   done
 }
 xc_emit() {
-  [ -z "$XC_ONLY" ] || [ "$XC_ONLY" = "$1" ] || return 0
+  case $XC_ONLY in
+    '' | "$1") ;;
+    '?') printf '%s\n' "$1"; return 0 ;;
+    *) return 0 ;;
+  esac
   [ "$XC_POLL" = 0 ] || xc_stop
   xc_n=$1; xc_e=$2; shift 2
   printf '\n@@%s BEGIN %s %s\n' "$XC_NONCE" "$xc_n" "$xc_e"
@@ -678,6 +682,7 @@ xc_rawreq() {   # only whole disks and partitions the kernel lists, only plain n
   case $2$3 in *[!0-9]*) return 0 ;; esac
   [ -n "$3" ] && [ -b "/dev/$1" ] && [ -e "/sys/class/block/$1" ] && xc_bin "raw/$1.$2" xc_piece "$1" "$2" "$3"
 }
+xc_names() { XC_ONLY='?'; xc_all; XC_ONLY=; }   # which sections there are: the workstation looks for lost ones
 # shellcheck disable=SC2086
 xc_serve() {
   xc_g=0
@@ -689,6 +694,7 @@ xc_serve() {
         [ -f "$xc_req" ] && xc_bin "get/$xc_g.data" xc_read "$xc_req" ;;
       'RAW '*) xc_rawreq ${xc_req#RAW } ;;
       'AGAIN '*) XC_ONLY=${xc_req#AGAIN }; xc_all </dev/null; XC_ONLY= ;;
+      NAMES) xc_sec get/names xc_names ;;
       QUIT) break ;;
     esac
     printf '\n@@%s READY\n' "$XC_NONCE"

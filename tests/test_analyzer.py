@@ -103,7 +103,13 @@ class CaseTests(H.TempCase):
         self.assertEqual(notes["processes"][0], "missing")
         self.assertEqual(notes["file list"][0], "missing")
         self.assertEqual(notes["system files"][0], "missing")
-        self.assertRegex(res["verdict"], "ONLY PARTLY EXAMINED|Only part of the firewall")
+        self.assertRegex(res["verdict"], "^NOT FINISHED: the collection ended early: connection lost: x")
+        self.assertEqual([f["title"] for f in res["findings"] if f["severity"] in ("CRITICAL", "HIGH")], [])     # no alarm because something is missing
+        whole, _ = self.case("gaps_whole", s, session={"prompt": "", "status": "complete"})
+        self.assertRegex(whole["verdict"], "ONLY PARTLY EXAMINED|Only part of the firewall")
+        for name in ("gaps", "gaps_whole"):
+            with open(os.path.join(self.tmp, name + "_out", "report.html"), encoding="utf-8") as fh:
+                self.assertRegex(fh.read(), "class='verdict v-(MEDIUM|HIGH|CRITICAL)'", name)       # not green
         self.assertEqual(notes["missing security fixes"][0], "missing")
         self.assertIn("proc/fds.txt", notes["collected sections"][1])
         self.assertIn("connection lost", notes["collection"][1])

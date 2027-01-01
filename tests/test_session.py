@@ -10,11 +10,13 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
 import fakefw
 import helpers as H
+import xgs_session
 from xgs_session import ANSI, DisplayFilter
 from xgs_unpack import unpack
 
@@ -35,6 +37,52 @@ class StopTests(H.TempCase):
             self.assertEqual(run.rc, 0)
             if first:
                 self.assertIn(first, run.out)
+
+
+class PortTests(H.TempCase):
+    def setUp(self):
+        self.addCleanup(setattr, xgs_session, "SYS_TTY", xgs_session.SYS_TTY)
+        xgs_session.SYS_TTY = tempfile.mkdtemp(dir=self.tmp)
+
+    def plug(self, name, usb, serial="A1", interface="00"):
+        base = os.path.join(xgs_session.SYS_TTY, "devices", usb)
+        port = os.path.join(base, usb + ":1.0", name)
+        os.makedirs(port)
+        for path, text in (("idVendor", "1a86"), ("idProduct", "7523"), ("serial", serial), (usb + ":1.0/bInterfaceNumber", interface),
+                           (usb + ":1.0/%s/port_number" % name, "0")):
+            if text:
+                with open(os.path.join(base, path), "w") as fh:
+                    fh.write(text + "\n")
+        os.makedirs(os.path.join(xgs_session.SYS_TTY, name))
+        os.symlink(port, os.path.join(xgs_session.SYS_TTY, name, "device"))
+
+    def link(self, port):
+        """A connection to this port, and the ports that were tried when it was plugged in again."""
+        link, tried = xgs_session.Link.__new__(xgs_session.Link), []
+        link.device, link.adapter = port, xgs_session.adapter(port)
+        link.others = [p for p in xgs_session.serial_ports(link.adapter) if p != port]
+        link.plug_in = tried.append
+        return link, tried
+
+    def test_adapter_is_found_under_another_name(self):
+        self.plug("ttyUSB0", "1-2")
+        self.assertEqual(xgs_session.adapter("/dev/ttyUSB0"), ("1a86", "7523", "A1", "00", "0"))
+        self.assertEqual(xgs_session.adapter("/dev/ttyS0"), ())
+        link, tried = self.link("/dev/ttyUSB0")
+        shutil.rmtree(os.path.join(xgs_session.SYS_TTY, "ttyUSB0"))
+        self.plug("ttyUSB1", "1-3", serial="B2")
+        self.assertFalse(link.plug_in_again())      # another adapter
+        self.plug("ttyUSB2", "1-4")
+        self.assertTrue(link.plug_in_again())
+        self.assertEqual(tried, ["/dev/ttyUSB2"])
+
+    def test_second_adapter_of_the_same_kind_is_left_alone(self):
+        self.plug("ttyUSB0", "1-2", serial="")
+        self.plug("ttyUSB1", "1-3", serial="")
+        link, tried = self.link("/dev/ttyUSB0")
+        shutil.rmtree(os.path.join(xgs_session.SYS_TTY, "ttyUSB0"))
+        self.assertFalse(link.plug_in_again())
+        self.assertEqual(tried, [])
 
 
 @unittest.skipUnless(fakefw.able(), "needs root, namespaces and busybox")
@@ -82,14 +130,26 @@ class SessionTests(H.TempCase):
             "password": dict(source=H.MOCK, args=quick, steps=[("password:", b"wrong\r")]),
             "other_menu": dict(source=H.MOCK, args=quick + ["--login-timeout", "4"], env={"MOCK_MENU": "other"}),
             "no_program": dict(source="/nonexistent/program", args=quick),
+            "endless": dict(source="sh -c 'while sleep 0.1; do echo some text; done'", args=quick, steps=[("press Ctrl-C once", b"\x1d")]),
         }
         cls.runs = {}
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             jobs = {n: pool.submit(cls.session, n, **p) for n, p in plans.items()}
             jobs["serial"] = pool.submit(cls.serial, "serial", ["--no-pull", "--speed", "460800"])
             jobs["stop_early"] = pool.submit(cls.serial, "stop_early", ["--no-pull", "--speed", "115200"], [H.PASSWORD, ("Shell reached", b"\x03")])
+            quick = ["--no-pull", "--speed", "460800"]
+            loose = {
+                "plug_back": pool.submit(cls.loose, "plug_back", {"SHOWN": 60000, "GONE": 1.5}, quick),
+                "plug_typed": pool.submit(cls.loose, "plug_typed", {"TYPED": 9000, "GONE": 1}, quick),
+                "plug_thrice": pool.submit(cls.loose, "plug_thrice", {"SHOWN": 25000, "GONE": 1, "TIMES": 3}, ["--get", "/etc/version"]),
+                "plug_gone": pool.submit(cls.loose, "plug_gone", {"SHOWN": 60000, "GONE": 12}, quick + ["--cable-wait", "1"], again=True),
+                "plug_gone_busy": pool.submit(cls.loose, "plug_gone_busy", {"SHOWN": 60000, "GONE": 2.5}, quick + ["--cable-wait", "1"], again=True),
+                "plug_restart": pool.submit(cls.loose, "plug_restart", {"SHOWN": 60000, "GONE": 1, "RESTART": 1}, quick),
+            }
             for n, j in jobs.items():
                 cls.runs[n] = j.result()
+            for j in loose.values():
+                cls.runs.update(j.result())
 
     @classmethod
     def case(cls, name):
@@ -114,7 +174,7 @@ class SessionTests(H.TempCase):
     def serial(cls, name, args, steps=(H.PASSWORD,)):
         """The same through a serial port, opened by the driver itself."""
         port = os.path.join(cls.tmp, "port_" + name)
-        env = dict(os.environ, MOCK_SHELL=cls.enter, MOCK_PROMPT="XGS2100_RL01_%s# " % fakefw.CLEAN_VERSION)
+        env = dict(os.environ, MOCK_SHELL=cls.enter, MOCK_PROMPT="XGS2100_RL01_%s# " % fakefw.CLEAN_VERSION, MOCK_CONSOLE="1")
         p = subprocess.Popen("exec %s serial '%s' %s" % (H.RELAY, port, H.MOCK), shell=True, env=env, stdin=subprocess.DEVNULL)
         try:
             for _ in range(100):
@@ -127,6 +187,29 @@ class SessionTests(H.TempCase):
         finally:
             p.kill()
             p.wait()
+
+    @classmethod
+    def loose(cls, name, relay, args, again=False):
+        """The same through a USB adapter with a loose plug. again: start a second time after the first run has given up."""
+        folder = tempfile.mkdtemp(prefix="xgs_test_", dir="/dev/shm")
+        port = os.path.join(folder, "ttyUSB0")
+        log = os.path.join(cls.tmp, name + ".menu")
+        env = dict(os.environ, MOCK_SHELL=cls.enter, MOCK_PROMPT="XGS2100_RL01_%s# " % fakefw.CLEAN_VERSION, MOCK_CONSOLE="1", MOCK_LOG=log,
+                   **{"RELAY_" + k: str(v) for k, v in relay.items()})
+        p = subprocess.Popen("exec %s unplug '%s' %s" % (H.RELAY, port, H.MOCK), shell=True, env=env, stdin=subprocess.DEVNULL)
+        try:
+            runs = {}
+            for n, steps in ((name, [H.PASSWORD]), (name + "_again", [("Press Enter", b"\r")]))[:2 if again else 1]:
+                for _ in range(300):
+                    if os.path.exists(port):
+                        break
+                    time.sleep(0.1)
+                runs[n] = cls.session(n, source=port, args=args, steps=steps)
+            return runs
+        finally:
+            p.kill()
+            p.wait()
+            shutil.rmtree(folder)
 
     def info(self, name):
         with open(os.path.join(self.case(name), "session.json"), encoding="utf-8") as fh:
@@ -176,6 +259,47 @@ class SessionTests(H.TempCase):
 
     def test_serial_port(self):
         self.assertComplete("serial")
+
+    def sections(self, name):
+        return {r.split("\t")[0] for r in self.read(name, "collected/sections.tsv").splitlines()[1:]}
+
+    def assertLoggedOut(self, name):
+        with open(os.path.join(self.tmp, name + ".menu")) as fh:
+            self.assertEqual(fh.read().split("\n")[:4], ["main 5", "device 3", "device 0", "main 0"], name)
+
+    def test_cable_loses_contact_for_a_moment(self):
+        """The run goes on, and what was lost meanwhile is collected again."""
+        for name, times in (("plug_back", 1), ("plug_typed", 1), ("plug_thrice", 3)):
+            self.assertComplete(name)
+            self.assertEqual(self.sections(name), self.sections("serial"), name)
+            lost = self.info(name)["cable_lost"]
+            self.assertEqual((len(lost), all(x.get("back_utc") for x in lost)), (times, True), lost)
+            self.assertEqual(self.info(name)["lost"], [])
+            self.assertLoggedOut(name)
+        self.assertIn(fakefw.CLEAN_VERSION, self.read("plug_thrice", "pulled/001_etc_version"))
+
+    def test_start_again_after_the_cable_was_gone(self):
+        """The console still belongs to the run that was cut off, whether its collector is done or still sending."""
+        for name in ("plug_gone", "plug_gone_busy"):
+            run = self.runs[name]
+            self.assertEqual(run.rc, 3, run.text[-2000:])
+            self.assertIn("did not come back within 1 seconds", self.info(name)["status"])
+            self.assertIn("You are still logged in on the firewall's console", run.text)
+            self.assertIn("An earlier run that was cut off is still at work", self.runs[name + "_again"].text)
+            self.assertComplete(name + "_again")
+            self.assertEqual(self.sections(name + "_again"), self.sections("serial"), name)
+            self.assertLoggedOut(name)
+
+    def test_text_that_does_not_stop(self):
+        self.assertEqual(self.info("endless")["status"], "given up during the login", self.runs["endless"].text[-500:])
+        self.assertEqual(self.runs["endless"].text.count("press Ctrl-C once"), 1)
+
+    def test_firewall_restarts_meanwhile(self):
+        """It asks for a login then. Nothing may be typed there."""
+        self.assertEqual(self.runs["plug_restart"].rc, 3)
+        self.assertIn("the firewall asks for a login again", self.info("plug_restart")["status"])
+        self.assertNotIn("Permission denied", self.read("plug_restart", "raw/session_output.log"))
+        self.assertNotIn("stty echo", self.read("plug_restart", "logs/session_typed.txt"))
 
     def test_lost_character_is_noticed_and_sent_again(self):
         self.assertIn("did not arrive unchanged, trying again more slowly", self.runs["loss"].text)

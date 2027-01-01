@@ -19,6 +19,7 @@ import codecs
 import datetime as dt
 import errno
 import fcntl
+import glob
 import gzip
 import hashlib
 import json
@@ -30,6 +31,7 @@ import select
 import shlex
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -53,6 +55,9 @@ EXIT = re.compile(r"(?im)^[ \t]*(\d{1,2})[.)]?[ \t]+(?:Exit|Log ?out)[ \t]*$")
 LOGIN = re.compile(r"(?im)^[^\n]{0,80}\b(?:password|login|user ?name)[ \t]*:[ \t]*$")
 ASKS_NUMBER = re.compile(r"(?i)\b(select|enter|choose)\b.*(menu|number|option|choice).*:\s*$")
 PROMPT = re.compile(r"^(?=.*[A-Za-z0-9~/])[^\n]{0,200}[#$]\s*$")
+# the collector of an earlier run that was cut off, still at work on this console
+LEFT = re.compile(r"(?m)^@@[a-z]{16} (?:BEGIN|END|DONE|READY)\b")
+SYS_TTY = "/sys/class/tty"
 RAW_PIECE = 32      # MiB asked for at a time
 # snapshots that are compared with each other: if one has to be taken again, all are
 TOGETHER = (("proc/ps_before", "proc/processes", "proc/hidden", "proc/ps_after"), ("net/proc_net", "proc/fds", "net/netstat"))
@@ -73,6 +78,69 @@ class Closed(Exception):
 
 class Stopped(Exception):
     """The user, or the time limit, ended the collection."""
+
+
+class Unplugged(Exception):
+    """The serial port has disappeared: a loose plug, or the USB adapter was reset."""
+
+
+class Replugged(Exception):
+    """It is back, but part of the collector was lost on its way to the firewall."""
+
+
+def adapter(port: str) -> tuple:
+    """Maker, product, serial number, interface and port number of the USB adapter behind a serial port. () for other ports."""
+    def text(name):
+        try:
+            with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+    d = os.path.realpath(os.path.join(SYS_TTY, os.path.basename(os.path.realpath(port)), "device"))
+    number, interface = text("port_number"), ""
+    while len(d) > 1:
+        interface = interface or text("bInterfaceNumber")
+        if text("idVendor"):
+            return text("idVendor"), text("idProduct"), text("serial"), interface, number
+        d = os.path.dirname(d)
+    return ()
+
+
+def serial_ports(like: tuple) -> list:
+    """The serial ports whose USB adapter looks like this one."""
+    try:
+        names = sorted(n for n in os.listdir(SYS_TTY) if n.startswith(("ttyUSB", "ttyACM")))
+    except OSError:
+        return []
+    return ["/dev/" + n for n in names if like and adapter("/dev/" + n) == like]
+
+
+def also_open_in(port: str) -> list:
+    """Other programs that have this port open. They would take part of the data away."""
+    real, found = os.path.realpath(port), set()
+    for fd in glob.glob("/proc/[0-9]*/fd/*"):
+        pid = fd.split("/")[2]
+        try:
+            if int(pid) != os.getpid() and os.readlink(fd) == real:
+                with open("/proc/%s/comm" % pid, encoding="utf-8", errors="replace") as fh:
+                    found.add("%s (process %s)" % (sanitize(fh.read().strip(), 40), pid))
+        except OSError:
+            pass
+    return sorted(found)
+
+
+def kernel_says() -> list:
+    """What this computer's kernel said about USB and serial ports in the last two minutes."""
+    try:
+        out = subprocess.run(["dmesg"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.decode("utf-8", "replace").split("\n"):
+        m = re.match(r"\[ *(\d+)\.\d+\] (.*\b(?:usb|tty(?:USB|ACM)\d).*)", line)
+        if m and time.monotonic() - int(m.group(1)) < 120:
+            found.append(sanitize(m.group(2), 160))
+    return found[-6:]
 
 
 class DisplayFilter:
@@ -100,16 +168,13 @@ class Link:
     device opened directly."""
 
     def __init__(self, argv=None, device=None, speed=38400):
-        self.pid, self.out, self.rate = 0, bytearray(), 0
+        self.pid, self.fd, self.out, self.rate = 0, -1, bytearray(), 0
+        self.device, self.speed, self.empty = device, speed, 0
         if device:
-            self.fd = os.open(device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            a = termios.tcgetattr(self.fd)
-            a[0] = a[1] = a[3] = 0
-            a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-            a[4] = a[5] = getattr(termios, "B%d" % speed)
-            a[6][termios.VMIN], a[6][termios.VTIME] = 1, 0
-            termios.tcsetattr(self.fd, termios.TCSANOW, a)
+            self.plug_in(device)
             self.rate = speed // 10
+            self.adapter = adapter(device)
+            self.others = [p for p in serial_ports(self.adapter) if p != os.path.realpath(device)]
         else:
             self.pid, self.fd = pty.fork()
             if self.pid == 0:
@@ -121,6 +186,36 @@ class Link:
                 os._exit(127)
             fcntl.fcntl(self.fd, fcntl.F_SETFL, fcntl.fcntl(self.fd, fcntl.F_GETFL) | os.O_NONBLOCK)
 
+    def plug_in(self, port: str) -> None:
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            a = termios.tcgetattr(fd)
+            a[0] = a[1] = a[3] = 0
+            a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            a[4] = a[5] = getattr(termios, "B%d" % self.speed)
+            a[6][termios.VMIN], a[6][termios.VTIME] = 1, 0
+            termios.tcsetattr(fd, termios.TCSANOW, a)
+        except termios.error as e:
+            os.close(fd)
+            raise OSError(*e.args)
+        self.fd, self.port, self.settings, self.empty = fd, port, a, 0
+
+    def plug_in_again(self) -> bool:
+        """Open the port if it is back. Its name can be another one then (ttyUSB0, ttyUSB1), so a USB adapter is known by
+        its maker, product and serial number, and a second one of the same kind is never taken for it."""
+        for port in [p for p in serial_ports(self.adapter) if p not in self.others] if self.adapter else [self.device]:
+            try:
+                self.plug_in(port)
+                return True
+            except OSError:
+                pass
+        return False
+
+    def unplugged(self) -> None:
+        os.close(self.fd)
+        self.fd = -1
+        raise Unplugged()
+
     def resize(self, rows: int, cols: int) -> None:
         if self.pid:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -131,8 +226,10 @@ class Link:
             del self.out[:n]
             if self.rate:
                 termios.tcdrain(self.fd)
-        except OSError as e:
-            if e.errno not in (errno.EAGAIN, errno.EINTR):
+        except (OSError, termios.error) as e:
+            if e.args[0] not in (errno.EAGAIN, errno.EINTR):
+                if self.device:
+                    self.unplugged()
                 raise Closed(str(e))
 
     def read(self) -> bytes:
@@ -142,8 +239,15 @@ class Link:
             if e.errno in (errno.EAGAIN, errno.EINTR):
                 return b""
             data = b""      # EIO: the program on the pseudo terminal has ended
+        self.empty = 0 if data else self.empty + 1
         if not data:
-            raise Closed("the connection was closed")
+            if not self.device or self.empty > 100:
+                raise Closed("the connection was closed")
+            try:        # works if the port is still there: another program has taken the data or changed the settings
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.settings)
+            except termios.error:
+                self.unplugged()
+            time.sleep(0.05)
         return data
 
     def close(self) -> int:
@@ -191,6 +295,9 @@ class Session:
         self.saved_tty = None
         self.status_shown = ""
         self.received = 0
+        self.breaks = 0                 # how often the serial port was gone for a while
+        self.nudged = float("-inf")     # when an empty line was sent last, to find out whether the collector is waiting
+        self.stale = False              # its answers may still be on their way
         self.parser = Parser(self.nonce)
         self.store = Store(os.path.join(self.case, "collected"))
         self.events = []
@@ -249,11 +356,15 @@ class Session:
                 self.on_keys(keys)
             else:
                 self.keys_open = False
-        if w:
-            self.link.flush()
-        if self.link.fd not in r:
+        try:
+            if w:
+                self.link.flush()
+            if self.link.fd not in r:
+                return b""
+            data = self.link.read()
+        except Unplugged:
+            self.cable_lost()
             return b""
-        data = self.link.read()
         if data:
             self.last, self.warned = time.monotonic(), False
             self.received += len(data)
@@ -261,6 +372,37 @@ class Session:
                 self.rec.write(data)
             self.tail = (self.tail + data)[-65536:]
         return data
+
+    def cable_lost(self) -> None:
+        """The serial port is gone. The collector on the firewall goes on, so wait for the port and go on as well."""
+        note = {"lost_utc": utc()}
+        self.info.setdefault("cable_lost", []).append(note)
+        self.breaks += 1
+        self.link.out.clear()
+        wait = min(self.a.cable_wait, 60) if self.state == "leave" else self.a.cable_wait       # only the logout is left then
+        time.sleep(0.5)         # until the kernel has said why
+        self.say("The connection to %s is lost: a loose plug, or the USB adapter was reset.\n%sCheck the plugs at both ends. Waiting up to %d seconds "
+                 "for it to come back. Ctrl-C: do not wait." % (self.link.port, "".join("  kernel: %s\n" % x for x in kernel_says()), wait))
+        end = time.monotonic() + wait
+        try:
+            while not self.link.plug_in_again():
+                if time.monotonic() > end or self.breaks > 50:
+                    raise Closed("the USB adapter of the console cable disappeared and did not come back within %d seconds" % wait)
+                if self.keys_open and select.select([0], [], [], 0.5)[0]:
+                    keys = os.read(0, 4096)
+                    self.keys_open = bool(keys)
+                    if CTRL_C in keys or CTRL_Q in keys:
+                        raise Closed("the USB adapter of the console cable disappeared, and the user did not wait for it")
+                elif not self.keys_open:
+                    time.sleep(0.5)
+        finally:
+            note["kernel"] = kernel_says()
+        note.update(back_utc=utc(), port=self.link.port)
+        self.say("It is back (%s). Going on." % self.link.port)
+        self.screen, self.typed, self.last, self.warned = "", False, time.monotonic(), False
+        self.nudged = float("-inf")
+        if self.state == "collect" and not self.parser.started:
+            raise Replugged()
 
     def on_keys(self, keys: bytes) -> None:
         if self.state != "login":
@@ -300,17 +442,50 @@ class Session:
         return None
 
     def who_answers(self, seconds: float) -> str:
-        """After Ctrl-C: "shell" if the marker comes back, "menu" if the shell has ended and a menu asks for a number, else ""."""
+        """After Ctrl-C: "shell" if the marker comes back, "menu" if the shell has ended and a menu asks for a number, "login" if
+        the firewall asks for a name or password, else ""."""
         self.tail = b""
         end = time.monotonic() + seconds
         while time.monotonic() < end and not self.quit:
             self.pump()
+            self.screen = ANSI.sub("", self.tail.decode("utf-8", "replace")).replace("\r", "")
             if re.search(re.escape(self.mark) + rb"END", self.tail):
                 return "shell"
-            self.screen = ANSI.sub("", self.tail.decode("utf-8", "replace")).replace("\r", "")
             if EXIT.search(self.screen) and ASKS_NUMBER.search(self.screen.rstrip("\n").rsplit("\n", 1)[-1].strip()):
                 return "menu"
+            if self.at_login():
+                return "login"
         return ""
+
+    def at_login(self) -> bool:
+        """The firewall asks for a name or password: the session has ended. Nothing may be typed there."""
+        last = ANSI.sub("", self.tail[-400:].decode("utf-8", "replace")).replace("\r", "").rsplit("\n", 1)[-1]
+        return time.monotonic() - self.last > 0.5 and bool(LOGIN.match(last))
+
+    def take_back(self) -> str:
+        """End what runs in the shell. Returns who answers then, see who_answers()."""
+        there, tries = "", 0
+        while not there and not self.quit:
+            tries += 1
+            if tries <= 4:
+                # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
+                # switching the terminal it only counts as text, so it is repeated until someone answers. Some shells end
+                # with it, and the menu is back: another Ctrl-C or a command would go to the menu then.
+                self.link.out[:] = CTRL_C
+                there = self.who_answers(1)
+                if not there:
+                    if tries > 1:       # Ctrl-C may be switched off here: end the transfer of the collector, or the collector
+                        for line in ("", self.mark.decode() + " EOF", "QUIT"):
+                            self.type_line(line)
+                    self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
+                    there = self.who_answers(4)
+            elif time.monotonic() - self.last > 30:
+                break
+            else:
+                if tries == 5:
+                    self.say("Ctrl-C has no effect on this firewall. Waiting until the collector ends. Ctrl-]: do not wait.")
+                there = self.who_answers(5)
+        return there
 
     def show(self, data: bytes) -> None:
         os.write(1, self.filter(data))
@@ -323,9 +498,10 @@ class Session:
                      "Go to the advanced shell yourself (5, then 3)." if self.a.manual_menu else
                      "The menu (5 Device Management, 3 Advanced Shell) is chosen for you.", "-" * 78))
         self.raw_terminal()
-        self.screen, picked, tried, seen, enters = "", {}, 0, "", 0
+        self.screen, picked, tried, seen, enters, ended = "", {}, 0, "", 0, 0
         dec = codecs.getincrementaldecoder("utf-8")("replace")
-        limit = time.monotonic() + self.a.login_timeout
+        calm = time.monotonic()
+        limit = calm + self.a.login_timeout
         while True:
             data = self.pump()
             if self.quit:
@@ -336,6 +512,12 @@ class Session:
                 self.show(data)
                 self.screen = (self.screen + ANSI.sub("", dec.decode(data)).replace("\r", ""))[-20000:]
                 limit = max(limit, time.monotonic() + min(120, self.a.login_timeout))
+            if ended < 2 and LEFT.search(self.screen):
+                ended += 1
+                self.say("\nAn earlier run that was cut off is still at work on the firewall. Ending it.")
+                self.take_back()
+                self.screen, self.last = LEFT.split(self.screen)[-1], time.monotonic()
+                continue
             line = self.screen.rstrip("\n").rsplit("\n", 1)[-1].strip()
             if self.force:
                 self.force = False
@@ -344,6 +526,11 @@ class Session:
                 self.say("\nNo shell answered at this prompt.")
                 continue
             quiet = time.monotonic() - self.last
+            if quiet >= 0.8:
+                calm = time.monotonic()
+            elif time.monotonic() - calm > 10:
+                calm = float("inf")         # say it once
+                self.say("\nThis text does not stop. If it belongs to a run that was cut off, press Ctrl-C once.")
             if quiet < 0.8 or self.typed or self.link.out:
                 continue
             if self.screen == seen:
@@ -413,6 +600,16 @@ class Session:
             self.say("The collector did not arrive unchanged%s." % (", trying again more slowly" if attempt == 0 else ""))
         return False
 
+    def start_over(self) -> None:
+        """The cable was gone while the collector was typed in, so part of it is missing: back to the prompt first."""
+        there = self.take_back()
+        if there == "menu":
+            self.type_line("", "(Enter)")       # shows the menu again
+        if there != "shell":
+            self.state = "login"
+            self.login()
+            self.state = "collect"
+
     def start_collector(self) -> None:
         a = self.a
         self.state = "collect"
@@ -430,6 +627,12 @@ class Session:
                 if not self.events and self.mark + b"END" in self.tail:
                     raise Closed("the collector ended early")
             idle = time.monotonic() - self.last
+            if idle > 5 and self.at_login():
+                raise Closed("the firewall asks for a login again, so its session has ended")
+            if self.breaks and idle > 5 and time.monotonic() - self.nudged > 30:
+                # the end may have been lost: a collector that is waiting for requests answers an empty line with READY
+                self.nudged, self.stale = time.monotonic(), True
+                self.link.out += b"\n"
             if idle > self.a.idle_limit:
                 raise Stopped("nothing arrived for %d minutes" % (self.a.idle_limit // 60))
             if idle > self.a.idle_limit / 2 and not self.warned:
@@ -455,22 +658,45 @@ class Session:
                 break
             elif kind == "bye":
                 raise Closed("the collector ended early")
+        for name in self.names_sent():
+            if name not in self.store.names:
+                self.say("  %s: lost" % name)
+                bad.append(name)
         for _ in range(3):
             names = []
             for b in bad:
                 names += [n for n in next((g for g in TOGETHER if b in g), (b,)) if n not in names]
             bad = []
             for name in names:
+                state = "lost"
                 for sec in self.request("AGAIN " + name):
-                    if sec.state in ("ok", "not hashed"):
+                    state = sec.state
+                    if state in ("ok", "not hashed"):
                         self.store.save(sec, again=True)
                         self.info.setdefault("collected_again", []).append(name)
-                    else:
-                        bad.append(name)
-                    self.say("  %s, once more: %s" % (name, sec.state))
+                if state not in ("ok", "not hashed"):
+                    bad.append(name)
+                self.say("  %s, once more: %s" % (name, state))
+        self.info["lost"] = [n for n in bad if n not in self.store.names]
+
+    def names_sent(self) -> list:
+        """The sections by the collector's own account: one can be lost without a trace."""
+        for _ in range(3):
+            for sec in self.request("NAMES"):
+                if sec.name == "get/names" and sec.state in ("ok", "not hashed"):
+                    return sec.data.decode("utf-8", "replace").split("\n")[:-1]
+        return []
 
     def request(self, line: str):
         """Send one request line and return the sections it produced."""
+        if self.stale:
+            self.stale, end = False, time.monotonic() + 1
+            while time.monotonic() < end:
+                data = self.pump()
+                if data:
+                    self.parser.feed(data)
+                    end = time.monotonic() + 1
+            self.events.clear()
         self.link.out += line.encode("utf-8", "surrogateescape") + b"\n"
         out = []
         while True:
@@ -501,7 +727,7 @@ class Session:
                 continue
             for _ in range(3):
                 secs = self.request("GET " + path)
-                if all(s.state in ("ok", "not hashed") for s in secs):
+                if secs and all(s.state in ("ok", "not hashed") for s in secs):
                     break
             info, data = "", None
             for s in secs:
@@ -609,30 +835,15 @@ class Session:
     def hand_back(self, finished: bool) -> None:
         """Serial console: leave the shell and log out, so that no open session stays behind."""
         self.state = "leave"
+        there = "login" if self.at_login() else ""
         if finished:
             self.link.out += b"QUIT\n"
             self.expect(re.escape(self.mark) + rb"END", 15)
-        there, tries = "", 0
-        while not finished and not there and not self.quit:
-            tries += 1
-            if tries <= 4:
-                # Ctrl-C drops the rest of the collector: the prompt must never get it as commands. While the shell is still
-                # switching the terminal it only counts as text, so it is repeated until someone answers. Some shells end
-                # with it, and the menu is back: another Ctrl-C or a command would go to the menu then.
-                self.link.out[:] = CTRL_C
-                there = self.who_answers(1)
-                if not there:
-                    if tries > 1:       # Ctrl-C may be switched off here: end the transfer of the collector, or the collector
-                        for line in ("", self.mark.decode() + " EOF", "QUIT"):
-                            self.type_line(line)
-                    self.type_line("printf '\\n%%s%%s\\n' %s END" % self.mark.decode())
-                    there = self.who_answers(4)
-            elif time.monotonic() - self.last > 30:
-                break
-            else:
-                if tries == 5:
-                    self.say("Ctrl-C has no effect on this firewall. Waiting until the collector ends. Ctrl-]: do not wait.")
-                there = self.who_answers(5)
+        elif not there:
+            there = self.take_back()
+        if there == "login":
+            self.say("Nobody is logged in on the firewall's console any more.")
+            return
         if there != "menu":
             self.screen = ""
             self.type_line("stty echo opost;unset S;exit")
@@ -704,6 +915,10 @@ class Session:
         if a.console and a.console.startswith("/dev/"):
             self.link = Link(device=a.console, speed=a.speed)
             self.say("Connected to %s at %d baud. Press Enter if nothing appears." % (a.console, a.speed))
+            others = also_open_in(a.console)
+            if others:
+                self.info["port_also_open_in"] = others
+                self.say("Warning: %s has this port open as well and may take part of the data away. Close it if you can." % ", ".join(others))
         elif a.console:
             self.link = Link(argv=shlex.split(a.console))
         else:
@@ -717,11 +932,19 @@ class Session:
             self.login()
             shell, self.state = True, "collect"
             self.say("\r\n" + "-" * 78 + "\nShell reached. The collection runs on its own now. Ctrl-C stops it and keeps what has arrived.")
-            if not self.bootstrap():
-                raise Closed("the collector could not be started")
-            self.start_collector()
-            self.info["status"] = "running"
-            self.collect()
+            again = False
+            while True:
+                try:
+                    if again:
+                        self.start_over()
+                    if not self.bootstrap():
+                        raise Closed("the collector could not be started")
+                    self.start_collector()
+                    self.info["status"] = "running"
+                    self.collect()
+                    break
+                except Replugged:
+                    again = True
             self.store.write_index()
             self.save_info()
             self.say("Collected %d sections, %s." % (len(self.store.rows), human_bytes(self.received)))
@@ -735,7 +958,7 @@ class Session:
         except Closed as e:
             self.info["status"] = "connection lost: %s" % e
         try:
-            if a.console and shell:
+            if a.console and shell and self.link.fd >= 0:
                 self.hand_back(self.info["status"] == "complete")
         except (Stopped, Closed):
             pass
@@ -752,8 +975,10 @@ class Session:
             code = self.link.close()
         st = self.info["status"]
         self.say("%s: %s" % ("Finished" if st == "complete" else "Ended early", st))
+        if a.console and shell and self.link.fd < 0:
+            self.say("You are still logged in on the firewall's console. Plug the cable in and start again: this ends the old run and logs out.")
         if st == "complete":
-            return 3 if self.info["damaged"] or self.info.get("raw_disk") == "incomplete" else 0
+            return 3 if self.info["damaged"] or self.info.get("lost") or self.info.get("raw_disk") == "incomplete" else 0
         if not self.store.rows:
             self.say("Nothing was collected%s." % (" (ssh ended with status %d)" % code if a.host and code > 0 else ""))
             return 1
@@ -797,6 +1022,7 @@ def main(argv=None) -> int:
     ap.add_argument("--raw-disk", action="append", default=[], metavar="NAME", help="copy this disk while the firewall runs (all = every internal disk)")
     ap.add_argument("--manual-menu", action="store_true", help="do not pick menu entries; go to the advanced shell yourself")
     ap.add_argument("--ioc", action="append", default=[], metavar="FILE", help="indicator file used to choose the files to copy")
+    ap.add_argument("--cable-wait", type=int, default=300, metavar="SECONDS", help="how long to wait if the USB adapter of the console cable disappears (default 300)")
     ap.add_argument("--login-timeout", type=int, default=900, help=argparse.SUPPRESS)
     ap.add_argument("--idle-limit", type=int, default=1800, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)

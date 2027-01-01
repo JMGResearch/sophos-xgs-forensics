@@ -156,6 +156,8 @@ def write_html(result: Dict[str, object], path: str, ctx: Context, max_events: i
     top = next((s for s in SEVERITIES if c.get(s)), "NONE")
     if top in ("LOW", "INFO"):
         top = "NONE"
+    if top == "NONE" and not result["verdict"].startswith("NO KNOWN"):
+        top = "MEDIUM"      # not green if the firewall was not really examined
     H: List[str] = []
     H.append("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>")
     H.append("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'none'\">")

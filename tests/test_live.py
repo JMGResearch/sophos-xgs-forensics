@@ -38,7 +38,7 @@ class LiveTests(H.TempCase):
             jobs = {
                 "clean": pool.submit(cls.forensic, "clean", ["--full", "--archive", "--note", "test of the script", "-e", "Tester"] + QUIET, prompt),
                 "bad": pool.submit(cls.forensic, "bad", ["--full", "--pull-mb", "64", "--ioc", cls.ioc] + QUIET),
-                "raw": pool.submit(cls.forensic, "raw", ["--quick", "--no-pull", "--raw-disk", "sda"] + QUIET, prompt),
+                "raw": pool.submit(cls.forensic, "raw", ["--quick", "--no-pull", "--get", "/etc/version", "--raw-disk", "sda"] + QUIET, prompt),
                 "wrong": pool.submit(cls.forensic, "wrong", QUIET, {}, [("password:", b"wrong\r")]),
             }
             for n, j in jobs.items():
@@ -115,6 +115,7 @@ class LiveTests(H.TempCase):
         pieces = [r.split("\t") for r in self.read("raw", "disk/raw_map.tsv").splitlines()[1:]]
         self.assertEqual(sum(int(p[2]) for p in pieces), os.path.getsize(self.disk))
         self.assertLess(os.path.getsize(os.path.join(self.case("raw"), "raw", "session_output.log")), 2 << 20)
+        self.assertIn("copied on request: /etc/version  sha256 %s  (complete)" % fakefw.digest(self.tree["raw"].root + "/etc/version"), run.text)
         # the command it recommends at the end works on the copy
         m = re.search(r"sudo bash '([^']+)' --usb '([^']+)'", run.text)
         p = subprocess.run(["bash", m.group(1), "--usb", m.group(2), "-c", "raw_disk", "-o", os.path.join(self.tmp, "cases"), "--no-lock"] + QUIET,

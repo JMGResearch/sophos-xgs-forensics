@@ -20,7 +20,7 @@
 set -uo pipefail
 umask 077
 
-SCRIPT_VERSION="1.2.2"
+SCRIPT_VERSION="1.2.3"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
@@ -499,6 +499,8 @@ finalize() {
     echo "manifest sha256: $(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" >&2
     echo "findings:        $CASE/FINDINGS.txt" >&2
     [ ! -f "$CASE/analysis/report.html" ] || echo "analysis report: $CASE/analysis/report.html" >&2
+    [ ! -f "$CASE/pulled/index.tsv" ] || awk -F '\t' '$3 == "asked for with --get" {
+      print "copied on request: " $2 ($9 == "" ? "" : "  sha256 " $9) "  (" $10 ")"}' "$CASE/pulled/index.tsv" >&2
     if [ "$RAW_DISK" -eq 1 ] && [ -f "$CASE/disk/evidence.txt" ]; then
       echo "Next, analyze the disk copy:  sudo bash '$SCRIPT_PATH' --usb '$CASE/disk'" >&2
     fi

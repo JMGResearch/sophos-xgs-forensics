@@ -60,6 +60,7 @@ You type the password yourself; it goes straight to the firewall and is not reco
 - Suspicious files are copied for a closer look, including programs that were deleted while they still run. `--get PATH` adds your own, `--no-pull` switches this off.
 - Over a console the default is `--quick`, with 64 KiB of each log and files cut at 512 KiB (the hash of the whole file is recorded anyway). Expect very roughly 30 to 45 minutes at 38400 baud. SSH takes a few minutes and collects more.
 - Messages that the firewall prints in between do no harm: every part carries a hash, and a damaged part is asked for again.
+- If the USB adapter of the console cable loses contact, the script waits up to five minutes for it, goes on and asks again for what was lost. If a run was cut off for good, just start again: the script ends what is left of the old run on the console first. A report that begins with NOT FINISHED says nothing about the firewall; repeat the run.
 - For the console give the device itself, or a command such as `--console "picocom -b 38400 /dev/ttyUSB0"`. `screen` and `minicom` redraw the text and do not work.
 - High availability: collect both nodes.
 

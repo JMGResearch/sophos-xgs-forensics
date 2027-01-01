@@ -251,6 +251,11 @@ class Analyzer:
                 f.note("permissions", "partial", "the collector did not run as root: files, sockets and processes of others are missing")
         if str(ctx.session.get("status", "")) not in ("", "complete"):
             f.note("collection", "partial", "the collection ended early: %s" % ctx.session.get("status"))
+        if ctx.session.get("lost"):
+            f.note("lost sections", "missing", ", ".join(map(str, ctx.session["lost"])))
+        if ctx.session.get("cable_lost"):
+            f.note("console cable", "ok" if ctx.session.get("status") == "complete" else "partial",
+                   "lost its connection %d time(s); what was missing was asked for again" % len(ctx.session["cable_lost"]))
 
     # ------------------------------------------------------------------ hardware and boot chain
     def hardware(self) -> None:
@@ -525,7 +530,7 @@ class Analyzer:
             if key not in seen:
                 seen.add(key)
                 inv.append("%s  %s" % (key, who or "?"))
-            if not who and s.proto.startswith("tcp") and s.inode and len(owned) * 5 >= len(listen) * 4 and \
+            if not self.owner.get(s.inode) and s.proto.startswith("tcp") and s.inode and len(owned) * 5 >= len(listen) * 4 and \
                     re.search(r"[:.]%d\s.*LISTEN" % s.lport, netstat):
                 f.add("NET-NOOWNER", "HIGH", C_HIDDEN, "TCP port %d is open but no process owns it" % s.lport,
                       "Listening on %s. Either the kernel itself listens (some file and VPN services do) or the process is hidden." % s.lip,
