@@ -69,6 +69,15 @@ class CompareTests(H.TempCase):
 
 
 class VerifyTests(H.TempCase):
+    def list_too(self, case, line):
+        """Add a line to the list and make the anchor fit, like someone who wants the case to look untouched."""
+        with open(os.path.join(case, "SHA256SUMS"), "a") as fh:
+            fh.write(line + "\n")
+        with open(os.path.join(case, "SHA256SUMS"), "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        with open(case + ".manifest.sha256", "w") as fh:
+            fh.write(digest + "\n")
+
     def case(self, name):
         folder = H.write_case(os.path.join(self.tmp, name), H.clean())
         lines = []
@@ -103,6 +112,29 @@ class VerifyTests(H.TempCase):
         rc, out, _ = H.run_cli("verify", b)
         self.assertEqual(rc, 1)
         self.assertIn("MISMATCH", out)
+
+    def test_what_a_link_leads_to_is_not_in_the_case(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "x.txt"), "w") as fh:
+            fh.write("not in the case")
+        line = hashlib.sha256(b"not in the case").hexdigest() + "  ./"
+        for name, target, listed in (("link_to_folder", outside, "extra/x.txt"), ("link_to_file", os.path.join(outside, "x.txt"), "extra")):
+            case = self.case(name)
+            os.symlink(target, os.path.join(case, "extra"))
+            rc, out, _ = H.run_cli("verify", case)     # not in the list: it is mentioned
+            self.assertEqual(rc, 0, out)
+            self.assertIn("unlisted: extra", out)
+            self.list_too(case, line + listed)
+            rc, out, _ = H.run_cli("verify", case)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("goes through a symbolic link, so the file is not in the case: " + listed, out)
+        case = self.case("link_to_list")
+        os.rename(os.path.join(case, "SHA256SUMS"), os.path.join(outside, "list"))
+        os.symlink(os.path.join(outside, "list"), os.path.join(case, "SHA256SUMS"))
+        rc, out, _ = H.run_cli("verify", case)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("SHA256SUMS is a symbolic link", out)
 
     def test_analysis_never_writes_into_a_finalized_case(self):
         folder = self.case("v_final")

@@ -1,5 +1,6 @@
 """Independent check of a finalized case folder: SHA256SUMS entries, files missing from it, and
-the manifest anchor (<case>.manifest.sha256) saved next to the folder."""
+the manifest anchor (<case>.manifest.sha256) saved next to the folder. Symbolic links are never
+followed, because what they point to is not in the case: a copy of the folder would not contain it."""
 from __future__ import annotations
 
 import hashlib
@@ -26,6 +27,9 @@ def verify_case(case: str, progress=None) -> Dict[str, object]:
     res: Dict[str, object] = {"case": case, "ok": False, "checked": 0, "mismatched": [], "missing": [], "unlisted": [],
                               "anchor": "not found", "errors": []}
     sums = os.path.join(case, "SHA256SUMS")
+    if os.path.islink(sums):
+        res["errors"].append("SHA256SUMS is a symbolic link, not a file in the case")
+        return res
     if not os.path.isfile(sums):
         res["errors"].append("SHA256SUMS not found (case not finalized?)")
         return res
@@ -47,7 +51,10 @@ def verify_case(case: str, progress=None) -> Dict[str, object]:
                 continue
             listed.add(rel)
             path = os.path.join(case, rel)
-            if not os.path.isfile(path) or os.path.islink(path):
+            if os.path.lexists(path) and os.path.realpath(path) != path:    # case itself has no links left in it
+                res["errors"].append("line %d goes through a symbolic link, so the file is not in the case: %s" % (n, sanitize(rel, 200)))
+                continue
+            if not os.path.isfile(path):
                 res["missing"].append(rel)
                 continue
             res["checked"] += 1
@@ -58,8 +65,8 @@ def verify_case(case: str, progress=None) -> Dict[str, object]:
                     res["mismatched"].append(rel)
             except OSError as e:
                 res["errors"].append("%s: %s" % (rel, e))
-    for d, _dirs, files in os.walk(case):
-        for fn in files:
+    for d, dirs, files in os.walk(case):
+        for fn in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
             rel = os.path.normpath(os.path.relpath(os.path.join(d, fn), case))
             if rel != "SHA256SUMS" and rel not in listed:
                 res["unlisted"].append(rel)
@@ -83,7 +90,7 @@ def format_result(res: Dict[str, object]) -> List[str]:
            "files checked: %s" % res["checked"],
            "mismatched: %d" % len(res["mismatched"]),
            "missing:    %d" % len(res["missing"]),
-           "not listed: %d (files added after finalizing)" % len(res["unlisted"]),
+           "not listed: %d (added after finalizing, or a link)" % len(res["unlisted"]),
            "anchor:     %s" % res["anchor"],
            "SHA256SUMS digest: %s" % res.get("sha256sums_digest", "?")]
     for k in ("mismatched", "missing", "unlisted"):
@@ -92,7 +99,7 @@ def format_result(res: Dict[str, object]) -> List[str]:
     for e in res["errors"]:
         out.append("  error: %s" % e)
     if res["ok"]:
-        extra = "; %d file(s) were added after finalizing (not covered)" % len(res["unlisted"]) if res["unlisted"] else ""
+        extra = "; %d not listed (not covered)" % len(res["unlisted"]) if res["unlisted"] else ""
         out.append("RESULT: OK - every listed file matches and the anchor agrees%s" % extra)
     else:
         out.append("RESULT: PROBLEMS FOUND")
